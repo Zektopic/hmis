@@ -1,16 +1,6 @@
 ---
 name: dev-issue-unattended
-description: >
-  Run one or more GitHub issues through their full lifecycle end-to-end with
-  NO pauses for user input — investigate, decide the approach, gather test
-  context, and run the CI/review loop entirely autonomously, documenting
-  every judgment call for after-the-fact review instead of asking. Accepts
-  a single issue, a batch of issue numbers/URLs, or an unfiled bug/request
-  described in plain text. Use ONLY when the user has explicitly said they
-  will be unreachable (away from the computer, asleep, offline) and wants
-  the issue(s) shipped as mergeable PR(s) without them. Do not use this for
-  normal work — use dev-issue instead, which asks for input at the same
-  points this skill auto-resolves.
+description: 'Run GitHub issue(s) end-to-end with NO user input: decide, implement, drive CI/review, log judgment calls. Use ONLY when the user said they are unreachable (away, asleep). Otherwise use dev-issue.'
 argument-hint: "[issue-number|issue-url][, issue-number|issue-url ...] | problem description"
 ---
 
@@ -319,7 +309,9 @@ ORDER BY <recency> LIMIT 5;
 ## 5. Develop
 
 Same as `dev-issue` step 5 — delegate by file type (`java-backend-developer`,
-`jsf-frontend-dev`), review each agent's actual diff before moving on.
+`jsf-frontend-dev`), review each agent's actual diff before moving on. Any
+edited `.xhtml` (not on a hotfix branch) is also upgraded to the UI guidelines
+in its own commit (`ui-guidelines` skill, "Touched page = upgraded page").
 
 ## 5a. Regenerate the DDL if the schema changed
 
@@ -387,7 +379,8 @@ step 9/11.
    against an already-open PR. Also dispatch `hmis-rules-reviewer`, plus
    `hmis-security-reviewer` when the diff touches auth, tokens, signed links,
    `ws/`, privileges or no-login pages, and `hmis-ux-reviewer` (non-blocking)
-   when it has `.xhtml`.
+   when it has `.xhtml`. When the diff changes money, stock or bill logic,
+   dispatch `hmis-rules-reviewer` with `model: opus` and `effort: medium`.
 3. **Triage each finding into one of three buckets:**
    - **In-scope, confirmed bug** → fix it, rebuild/redeploy, re-run the
      relevant Playwright/DB verification from step 7, and fold the fix into
@@ -510,11 +503,16 @@ Repeat, up to **3 cycles**:
    missed, per this project's autonomous-session pattern.
 2. If checks fail: investigate, fix, push, go to 1.
 3. Once checks pass: run the `review-pr` skill. Auto-apply fixes matching its
-   documented false-positive/valid-fix patterns.
+   documented false-positive/valid-fix patterns. Decline and resolve bot
+   suggestions that change the design or flow, or bring a pattern most of the
+   codebase does not use (PR Review §2a); record each in the PR's judgment-call
+   log for the lead developer instead of implementing it.
    **If CodeRabbit or Codex is rate-limited or out of usage** (its check or
    comment says "rate limited", "usage limit" or similar), the PR has no
    independent review. Dispatch the `hmis-rules-reviewer` agent
    on `gh pr diff <PR#>` (several PRs can go to one agent).
+   When a diff changes money, stock or bill logic, use `model: opus` and
+   `effort: medium`.
    Post its findings and what you did with each as a PR comment. Fix the
    valid ones on the branch, then re-run step 7 for anything you changed.
    Do this before reporting the PR mergeable; don't wait for the bot's limit

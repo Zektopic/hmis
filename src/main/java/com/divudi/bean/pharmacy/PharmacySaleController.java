@@ -89,9 +89,12 @@ import com.divudi.core.facade.UserStockFacade;
 import com.divudi.service.AuditService;
 import com.divudi.service.BillService;
 import com.divudi.service.DiscountSchemeValidationService;
+import com.divudi.service.FlatRateDiscountService;
 import com.divudi.service.PaymentService;
 
 import java.io.Serializable;
+import java.util.logging.Level;
+import java.util.logging.Logger;
 import java.math.BigDecimal;
 import java.util.ArrayList;
 import java.util.Calendar;
@@ -130,6 +133,9 @@ public class PharmacySaleController implements Serializable, ControllerWithPatie
     private UserStockController userStockController;
     @Inject
     private PriceMatrixController priceMatrixController;
+    @EJB
+    private FlatRateDiscountService flatRateDiscountService;
+    private static final Logger LOGGER = Logger.getLogger(PharmacySaleController.class.getName());
     @Inject
     private PaymentSchemeController PaymentSchemeController;
     @Inject
@@ -219,6 +225,8 @@ public class PharmacySaleController implements Serializable, ControllerWithPatie
     StockDTO stockDto;
     private List<ClinicalFindingValue> allergyListOfPatient;
     private boolean billSettlingStarted;
+    // True when the bill gross is below the scheme minimum bill value: the bill has no discount at all (#26449).
+    private boolean schemeDiscountWithheld;
 
     private PaymentScheme paymentScheme;
 
@@ -866,11 +874,14 @@ public class PharmacySaleController implements Serializable, ControllerWithPatie
     public void recieveRemainAmountAutomatically() {
         double remainAmount = calculatRemainForMultiplePaymentTotal();
         if (paymentMethod == PaymentMethod.MultiplePaymentMethods) {
-            int arrSize = paymentMethodData.getPaymentMethodMultiple().getMultiplePaymentMethodComponentDetails().size();
+            int arrSize = getPaymentMethodData().getPaymentMethodMultiple().getMultiplePaymentMethodComponentDetails().size();
             if (arrSize == 0) {
                 return; // No payment methods added yet
             }
-            ComponentDetail pm = paymentMethodData.getPaymentMethodMultiple().getMultiplePaymentMethodComponentDetails().get(arrSize - 1);
+            ComponentDetail pm = com.divudi.core.data.dataStructure.ComponentDetail.autoFillTarget(getPaymentMethodData().getPaymentMethodMultiple().getMultiplePaymentMethodComponentDetails());
+            if (pm == null) {
+                return;
+            }
             if (pm.getPaymentMethodData() == null) {
                 return; // Payment method data not initialized
             }
@@ -978,6 +989,7 @@ public class PharmacySaleController implements Serializable, ControllerWithPatie
     }
 
     public void onEdit(RowEditEvent event) {
+        schemeDiscountWithheld = false;
         BillItem tmp = (BillItem) event.getObject();
         if (tmp == null) {
             return;
@@ -1064,6 +1076,7 @@ public class PharmacySaleController implements Serializable, ControllerWithPatie
     }
 
     public void quantityInTableChangeEvent(BillItem tmp) {
+        schemeDiscountWithheld = false;
         if (tmp == null) {
             return;
         }
@@ -1093,6 +1106,16 @@ public class PharmacySaleController implements Serializable, ControllerWithPatie
 
         calculateBillItemsAndBillTotalsOfPreBill();
         editingQty = null;
+    }
+
+    /** Stops the settle when the patient was merged or retired after it was selected (#26631). Fails closed. */
+    private boolean patientRetiredBlocksSettle() {
+        String refusal = PharmacyPatientRetiredGuard.refusalMessage(patientFacade, getPatient());
+        if (refusal != null) {
+            JsfUtil.addErrorMessage(refusal);
+            return true;
+        }
+        return false;
     }
 
     private Patient savePatient() {
@@ -1673,6 +1696,7 @@ public class PharmacySaleController implements Serializable, ControllerWithPatie
     }
 
     public void addBillItem() {
+        schemeDiscountWithheld = false;
         if (configOptionApplicationController.getBooleanValueByKey("Add quantity from multiple batches in pharmacy retail billing")) {
             addBillItemMultipleBatches();
         } else {
@@ -1715,6 +1739,13 @@ public class PharmacySaleController implements Serializable, ControllerWithPatie
     }
 
     public void calculatePreBillTotals() {
+        if (!schemeDiscountWithheld && flatRateDiscountService.isFlatRateApplied(getPaymentScheme())) {
+            flatRateDiscountService.applyToRetailLines(getPreBill().getBillItems(), getPaymentScheme(), getPaymentMethod());
+        }
+        sumPreBillTotals();
+    }
+
+    private void sumPreBillTotals() {
         getPreBill().setTotal(0);
         double netTotal = 0.0, grossTotal = 0.0, discountTotal = 0.0;
         int index = 0;
@@ -1914,6 +1945,7 @@ public class PharmacySaleController implements Serializable, ControllerWithPatie
      * @param encounterMedicines visit medicines of the OPD encounter
      */
     public void addBillItemsFromEncounterMedicines(List<ClinicalFindingValue> encounterMedicines) {
+        schemeDiscountWithheld = false;
         if (encounterMedicines == null || encounterMedicines.isEmpty()) {
             return;
         }
@@ -2026,6 +2058,7 @@ public class PharmacySaleController implements Serializable, ControllerWithPatie
     }
 
     public void addBillItemMultipleBatches() {
+        schemeDiscountWithheld = false;
         editingQty = null;
         errorMessage = null;
 
@@ -2344,8 +2377,7 @@ public class PharmacySaleController implements Serializable, ControllerWithPatie
         // Handle Institution ID generation (completely separate)
         String insId;
         if (configOptionApplicationController.getBooleanValueByKey("Bill Number Generation Strategy for Pharmacy Sale Pre Bill - Prefix + Institution Code + Year + Yearly Number", false)) {
-            insId = getBillNumberBean().institutionBillNumberGeneratorYearlyWithPrefixInsYearCountInstitutionWide(
-                    sessionController.getDepartment(), BillTypeAtomic.PHARMACY_RETAIL_SALE_PRE);
+            insId = deptId; // Same number as deptId: do not consume the yearly counter twice
         } else {
             if (configOptionApplicationController.getBooleanValueByKey("Bill Number Generation Strategy for Pharmacy Sale Pre Bill - Prefix + Department Code + Institution Code + Year + Yearly Number", false)) {
                 insId = deptId; // Use same number as department to avoid consuming counter twice
@@ -2422,8 +2454,7 @@ public class PharmacySaleController implements Serializable, ControllerWithPatie
         // Handle Institution ID generation
         String insId;
         if (configOptionApplicationController.getBooleanValueByKey("Bill Number Generation Strategy for Pharmacy Sale Cashier Pre Bill - Prefix + Institution Code + Year + Yearly Number", false)) {
-            insId = getBillNumberBean().institutionBillNumberGeneratorYearlyWithPrefixInsYearCountInstitutionWide(
-                    sessionController.getDepartment(), BillTypeAtomic.PHARMACY_RETAIL_SALE_PRE_TO_SETTLE_AT_CASHIER);
+            insId = deptId; // Same number as deptId: do not consume the yearly counter twice
         } else {
             // Check if department strategy is enabled
             if (configOptionApplicationController.getBooleanValueByKey("Bill Number Generation Strategy for Pharmacy Sale Cashier Pre Bill - Prefix + Department Code + Institution Code + Year + Yearly Number", false)) {
@@ -2497,6 +2528,17 @@ public class PharmacySaleController implements Serializable, ControllerWithPatie
         getBillFacade().edit(getPreBill());
     }
 
+    // A line that fails on stock lowers the gross total. A flat rate bill keeps the rates quoted before
+    // Settle, so that its net total cannot rise above the amount tendered (#26591).
+    private void recalculateAfterStockDeduction() {
+        if (flatRateDiscountService.isFlatRateApplied(getPaymentScheme())) {
+            flatRateDiscountService.keepQuotedRates(getPreBill().getBillItems());
+            sumPreBillTotals();
+        } else {
+            calculateRatesForAllBillItemsInPreBill();
+        }
+    }
+
     private void savePreBillItems() {
         for (BillItem tbi : getPreBill().getBillItems()) {
 //            if (execureOnEditActions(tbi)) {
@@ -2549,7 +2591,7 @@ public class PharmacySaleController implements Serializable, ControllerWithPatie
 
         userStockController.retiredAllUserStockContainer(getSessionController().getLoggedUser());
 
-        calculateRatesForAllBillItemsInPreBill();
+        recalculateAfterStockDeduction();
 
         getBillFacade().edit(getPreBill());
     }
@@ -3003,6 +3045,10 @@ public class PharmacySaleController implements Serializable, ControllerWithPatie
             }
         }
 
+        if (patientRetiredBlocksSettle()) {
+            billSettlingStarted = false;
+            return null;
+        }
         Patient pt = null;
         if (getPatient() != null && getPatient().getPerson() != null) {
             String name = getPatient().getPerson().getName();
@@ -3222,6 +3268,10 @@ public class PharmacySaleController implements Serializable, ControllerWithPatie
             }
         }
 
+        if (patientRetiredBlocksSettle()) {
+            billSettlingStarted = false;
+            return;
+        }
         Patient pt = null;
         if (getPatient() != null && getPatient().getPerson() != null) {
             String name = getPatient().getPerson().getName();
@@ -3470,6 +3520,9 @@ public class PharmacySaleController implements Serializable, ControllerWithPatie
                             break;
                         case Staff_Welfare:
                             multiplePaymentMethodTotalValue += cd.getPaymentMethodData().getStaffWelfare().getTotalValue();
+                            break;
+                        case OnlineSettlement:
+                            multiplePaymentMethodTotalValue += cd.getPaymentMethodData().getOnlineSettlement().getTotalValue();
                             break;
                         default:
                             break;
@@ -3873,6 +3926,20 @@ public class PharmacySaleController implements Serializable, ControllerWithPatie
             }
         }
 
+        String minimumBillValueNotice;
+        try {
+            minimumBillValueNotice = applySchemeMinimumBillValue();
+        } catch (RuntimeException e) {
+            releaseSettleAfterDiscountFailure(e);
+            return;
+        }
+        if (minimumBillValueNotice != null && !paymentCoversNewNetTotal()) {
+            billSettlingStarted = false;
+            JsfUtil.addWarningMessage("The bill total is less than the minimum for the discount scheme. The discount is removed. The new net total is "
+                    + String.format("%.2f", getPreBill().getNetTotal()) + ". Enter the payment again and click Settle.");
+            return;
+        }
+
         if (errorCheckForSaleBill()) {
             billSettlingStarted = false;
             return;
@@ -3882,9 +3949,18 @@ public class PharmacySaleController implements Serializable, ControllerWithPatie
             return;
         }
 
+        if (patientRetiredBlocksSettle()) {
+            billSettlingStarted = false;
+            return;
+        }
         Patient pt = savePatient();
 
-        calculateRatesForAllBillItemsInPreBill();
+        try {
+            calculateRatesForAllBillItemsInPreBill();
+        } catch (RuntimeException e) {
+            releaseSettleAfterDiscountFailure(e);
+            return;
+        }
 
         savePreBill(pt);
         savePreBillItems(); // Stocks are Updated here
@@ -3913,7 +3989,53 @@ public class PharmacySaleController implements Serializable, ControllerWithPatie
         resetAll();
         billSettlingStarted = false;
         billPreview = true;
+        if (minimumBillValueNotice != null) {
+            JsfUtil.addSuccessMessage(minimumBillValueNotice);
+        }
 
+    }
+
+    // For a failure before the bill and the stock are saved. Releases the latch, or every later Settle click
+    // is ignored (#26591).
+    private void releaseSettleAfterDiscountFailure(RuntimeException e) {
+        LOGGER.log(Level.SEVERE, "Could not work out the discount at settle", e);
+        billSettlingStarted = false;
+        JsfUtil.addErrorMessage("Could not work out the discount. The bill is not settled. Please try again.");
+    }
+
+    /**
+     * Minimum bill value of the discount scheme (#26449). Works out again, at Settle, whether the bill
+     * gross (before discount) is below the scheme minimum. If it is, the bill has no discount at all
+     * and the totals are calculated again. Returns the notice to show after a successful settle, or
+     * null when the discount stays.
+     */
+    private String applySchemeMinimumBillValue() {
+        boolean withheldBefore = schemeDiscountWithheld;
+        schemeDiscountWithheld = false;
+        if (getPaymentScheme() == null) {
+            if (withheldBefore) {
+                calculateRatesForAllBillItemsInPreBill();
+            }
+            return null;
+        }
+        calculateRatesForAllBillItemsInPreBill();
+        if (!DiscountSchemeValidationService.isBelowMinimumBillValue(getPaymentScheme(), getPreBill().getTotal())) {
+            return null;
+        }
+        schemeDiscountWithheld = true;
+        calculateRatesForAllBillItemsInPreBill();
+        return "The bill total is less than the minimum for the discount scheme. The discount is removed. New net total: "
+                + String.format("%.2f", getPreBill().getNetTotal()) + ".";
+    }
+
+    // True when the payment already entered still covers the net total after the discount is removed.
+    private boolean paymentCoversNewNetTotal() {
+        double newNet = getPreBill().getNetTotal();
+        if (paymentMethod == PaymentMethod.Cash) {
+            return !configOptionApplicationController.getBooleanValueByKey("Need to Enter the Cash Tendered Amount to Settle Pharmacy Retail Bill", true)
+                    || cashPaid >= newNet;
+        }
+        return DiscountSchemeValidationService.nonCashPaymentMatchesNewNetTotal(paymentMethod, getPaymentMethodData(), newNet);
     }
 
     /**
@@ -4095,6 +4217,7 @@ public class PharmacySaleController implements Serializable, ControllerWithPatie
     }
 
     public void addBillItemOld() {
+        schemeDiscountWithheld = false;
         editingQty = null;
 
         if (billItem == null) {
@@ -4154,6 +4277,7 @@ public class PharmacySaleController implements Serializable, ControllerWithPatie
     }
 
     public void removeBillItem(BillItem b) {
+        schemeDiscountWithheld = false;
         userStockController.removeUserStock(b.getTransUserStock(), getSessionController().getLoggedUser());
         getPreBill().getBillItems().remove(b.getSearialNo());
 
@@ -4161,6 +4285,7 @@ public class PharmacySaleController implements Serializable, ControllerWithPatie
     }
 
     public void removeSelectedBillItems() {
+        schemeDiscountWithheld = false;
         if (selectedBillItems == null || selectedBillItems.isEmpty()) {
             JsfUtil.addErrorMessage("Please select items to delete");
             return;
@@ -4253,11 +4378,13 @@ public class PharmacySaleController implements Serializable, ControllerWithPatie
     }
 
     public void paymentSchemeChanged(AjaxBehaviorEvent ajaxBehavior) {
+        schemeDiscountWithheld = false;
         calculateRatesForAllBillItemsInPreBill();
     }
 
     @Deprecated // Use listnerForPaymentMethodChange
     public void changeListener() {
+        schemeDiscountWithheld = false;
         if (paymentMethod == PaymentMethod.PatientDeposit) {
             getPaymentMethodData().getPatient_deposit().setPatient(patient);
         }
@@ -4291,6 +4418,15 @@ public class PharmacySaleController implements Serializable, ControllerWithPatie
         this.priceMatrixController = priceMatrixController;
     }
 
+    /**
+     * When the bill gross is below the scheme minimum bill value the bill has no discount at all: not
+     * the scheme discount, not the payment method discount (decision on #26449). To let the payment
+     * method discount stay, change this method only.
+     */
+    private boolean isDiscountWithheldBelowMinimumBillValue() {
+        return schemeDiscountWithheld;
+    }
+
     //    TO check the functionality
     public double calculateBillItemDiscountRate(BillItem bi) {
         if (bi == null) {
@@ -4309,6 +4445,10 @@ public class PharmacySaleController implements Serializable, ControllerWithPatie
         double retailRate = bi.getPharmaceuticalBillItem().getStock().getItemBatch().getRetailsaleRate();
         double discountRate = 0;
         boolean discountAllowed = bi.getItem().isDiscountAllowed();
+        if (isDiscountWithheldBelowMinimumBillValue()) {
+            bi.setPriceMatrix(null);
+            return 0.0;
+        }
 //        MembershipScheme membershipScheme = membershipSchemeController.fetchPatientMembershipScheme(getPatient(), getSessionController().getApplicationPreference().isMembershipExpires());
         //MEMBERSHIPSCHEME DISCOUNT
 //        if (membershipScheme != null && discountAllowed) {
@@ -4342,6 +4482,12 @@ public class PharmacySaleController implements Serializable, ControllerWithPatie
 //            }
 //        }
 //
+        // FLAT RATE SCHEME (#26591): the rate depends on the bill total, so it is put on all lines with the totals.
+        if (flatRateDiscountService.isFlatRateApplied(getPaymentScheme())) {
+            bi.setPriceMatrix(null);
+            return 0.0;
+        }
+
         //PAYMENTSCHEME DISCOUNT
 
         if (getPaymentScheme() != null && discountAllowed) {
@@ -4574,6 +4720,7 @@ public class PharmacySaleController implements Serializable, ControllerWithPatie
         comment = null;
         token = null;
         currentToken = null;
+        schemeDiscountWithheld = false;
 
     }
 
@@ -4977,6 +5124,7 @@ public class PharmacySaleController implements Serializable, ControllerWithPatie
 
     @Override
     public void listnerForPaymentMethodChange() {
+        schemeDiscountWithheld = false;
         if (paymentMethod == PaymentMethod.PatientDeposit) {
             if (patient == null || patient.getId() == null) {
                 return; // Patient not selected yet, ignore

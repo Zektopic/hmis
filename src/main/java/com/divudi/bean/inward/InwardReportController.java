@@ -36,6 +36,7 @@ import static com.divudi.core.data.inward.AdmissionStatus.ANY_STATUS;
 import static com.divudi.core.data.inward.AdmissionStatus.DISCHARGED_AND_FINAL_BILL_COMPLETED;
 import static com.divudi.core.data.inward.AdmissionStatus.DISCHARGED_BUT_FINAL_BILL_NOT_COMPLETED;
 import com.divudi.core.data.inward.InwardChargeType;
+import com.divudi.core.data.inward.InwardMedicineBillTypes;
 
 import com.divudi.core.entity.Bill;
 import com.divudi.core.entity.BillItem;
@@ -148,6 +149,7 @@ import com.itextpdf.html2pdf.ConverterProperties;
 import com.itextpdf.kernel.geom.PageSize;
 import com.itextpdf.kernel.pdf.PdfDocument;
 import com.itextpdf.kernel.pdf.PdfWriter;
+import java.util.Objects;
 import java.util.stream.Collectors;
 
 import com.lowagie.text.Document;
@@ -298,6 +300,12 @@ public class InwardReportController implements Serializable {
     private Category category;
     private List<RoomCategory> roomCategories;
     private boolean withProfessionalFee;
+    // Filters used for the current IP income bundle, so labels and exports match its rows
+    private String ipIncomeAppliedVisitType;
+    private String ipIncomeAppliedPaymentType;
+    private boolean ipIncomeAppliedWithProfessionalFee;
+    private String ipIncomeAppliedAdmissionTypesLabel;
+    private String ipIncomeAppliedRoomCategoriesLabel;
     private double ipIncomeTotalSponsorPay;
     private double ipIncomeTotalPatientPay;
     private ReportTemplateRowBundle bundle;
@@ -357,6 +365,7 @@ public class InwardReportController implements Serializable {
     private String admissionReportProcessedBy;
     private double ipIncomeCashTotal;
     private double ipIncomeCreditTotal;
+    private double ipIncomeNoPaymentMethodTotal;
 
     private List<Map<String, Object>> ipIncomeBillDiscounts;
     private double ipIncomeTotalBillDiscount;
@@ -2202,6 +2211,33 @@ public class InwardReportController implements Serializable {
             return;
         }
         bundle = generateIpIncomeCategoryWiseReport();
+        ipIncomeAppliedVisitType = visitType;
+        ipIncomeAppliedPaymentType = paymentType;
+        ipIncomeAppliedWithProfessionalFee = withProfessionalFee;
+        ipIncomeAppliedAdmissionTypesLabel = joinNames(admissionTypes, AdmissionType::getName);
+        ipIncomeAppliedRoomCategoriesLabel = joinNames(roomCategories, RoomCategory::getName);
+    }
+
+    private static <T> String joinNames(List<T> list, java.util.function.Function<T, String> nameOf) {
+        if (list == null || list.isEmpty()) {
+            return "All";
+        }
+        return list.stream()
+                .filter(Objects::nonNull)
+                .map(nameOf)
+                .collect(Collectors.joining(", "));
+    }
+
+    /**
+     * True when the current bundle was built as a detail report. Read from the
+     * bundle, not from the editable report type filter.
+     */
+    public boolean isIpIncomeDetailBundle() {
+        return bundle != null && "ip_income_category_wise_detail".equals(bundle.getBundleType());
+    }
+
+    public boolean isIpIncomeSummaryBundle() {
+        return bundle != null && "ip_income_category_wise_summary".equals(bundle.getBundleType());
     }
 
     public ReportTemplateRowBundle generateIpIncomeCategoryWiseReport() {
@@ -2215,14 +2251,14 @@ public class InwardReportController implements Serializable {
         List<BillTypeAtomic> btasIP = new ArrayList<>();
 
         if ("IP".equals(visitType)) {
-            btasIP.addAll(BillTypeAtomic.findByServiceType(ServiceType.INWARD_SERVICE));
+            btasIP.addAll(ipIncomeChargeableBillTypes());
         }
         if ("OP".equals(visitType)) {
-            btasOP.addAll(BillTypeAtomic.findByServiceType(ServiceType.OPD));
+            btasOP.addAll(ipIncomeOpdBillTypes());
         }
         if ("Any".equals(visitType)) {
-            btasIP.addAll(BillTypeAtomic.findByServiceType(ServiceType.INWARD_SERVICE));
-            btasOP.addAll(BillTypeAtomic.findByServiceType(ServiceType.OPD));
+            btasIP.addAll(ipIncomeChargeableBillTypes());
+            btasOP.addAll(ipIncomeOpdBillTypes());
 
         }
 
@@ -2284,6 +2320,70 @@ public class InwardReportController implements Serializable {
         return rtrb;
     }
 
+    /**
+     * The cancellation of a BHT issue return shares its bill type with the retail and OPD
+     * return cancels, so it counts as inpatient income only on a bill with a patient encounter.
+     */
+    private static final String IP_INCOME_RETURN_CANCEL_NEEDS_ENCOUNTER
+            = " and (b.billTypeAtomic <> :retCancel or b.patientEncounter is not null) ";
+
+    /**
+     * A batch cancellation of an OPD prebill batch reverses the prebills. A
+     * collected prebill points to its cashier collection bill, which the report
+     * counts, so the reversal nets it off. An uncollected prebill has no
+     * collection bill and is not counted, so its reversal is left out too.
+     * Otherwise it shows as negative income.
+     */
+    private static final String OPD_INCOME_SKIP_UNCOLLECTED_PREBILL_REVERSAL
+            = " and (origB is null or b.billTypeAtomic not in :batchCancelTypes"
+            + " or origB.billTypeAtomic not in :preBillTypes or origB.referenceBill is not null) ";
+
+    /**
+     * Inward bills that are actually charged to a BHT. Requests, drafts,
+     * acceptances, theatre store transfers and ward consumption bills share
+     * ServiceType.INWARD_SERVICE but are not income, and counting them
+     * double-counted medicines (issue #21671). Medicines use the same set as
+     * the BHT medicine total so the two cannot drift apart.
+     */
+    private List<BillTypeAtomic> ipIncomeChargeableBillTypes() {
+        List<BillTypeAtomic> btas = new ArrayList<>(Arrays.asList(
+                BillTypeAtomic.INWARD_SERVICE_BILL,
+                BillTypeAtomic.INWARD_SERVICE_BILL_CANCELLATION,
+                BillTypeAtomic.INWARD_SERVICE_BILL_CANCELLATION_DURING_BATCH_BILL_CANCELLATION,
+                BillTypeAtomic.INWARD_SERVICE_BILL_REFUND,
+                BillTypeAtomic.INWARD_SERVICE_BATCH_BILL,
+                BillTypeAtomic.INWARD_SERVICE_BATCH_BILL_CANCELLATION,
+                BillTypeAtomic.INWARD_SERVICE_BATCH_BILL_REFUND,
+                BillTypeAtomic.INWARD_OUTSIDE_CHARGES_BILL,
+                BillTypeAtomic.INWARD_OUTSIDE_CHARGES_BILL_CANCELLATION
+        ));
+        btas.addAll(inwardBeanController.getInwardMedicineBillTypes());
+        return btas;
+    }
+
+    /**
+     * OPD bills that carry the service income, one bill per service (#25996).
+     * Every ServiceType.OPD bill type was used before. That counted the cashier
+     * flow twice: the "to collect payment at cashier" bill and the cashier
+     * collection bill hold the same items. A batch cancellation then took off
+     * only one copy. Batch bills hold no items, and credit settlement bills
+     * pay for bills that are already counted, so neither is listed here.
+     */
+    private List<BillTypeAtomic> ipIncomeOpdBillTypes() {
+        return new ArrayList<>(Arrays.asList(
+                BillTypeAtomic.OPD_BILL_WITH_PAYMENT,
+                BillTypeAtomic.OPD_BILL_PAYMENT_COLLECTION_AT_CASHIER,
+                BillTypeAtomic.OPD_BILL_CANCELLATION,
+                BillTypeAtomic.OPD_BILL_CANCELLATION_DURING_BATCH_BILL_CANCELLATION,
+                BillTypeAtomic.OPD_BILL_REFUND,
+                BillTypeAtomic.PACKAGE_OPD_BILL_WITH_PAYMENT,
+                BillTypeAtomic.PACKAGE_OPD_BILL_PAYMENT_COLLECTION_AT_CASHIER,
+                BillTypeAtomic.PACKAGE_OPD_BILL_CANCELLATION,
+                BillTypeAtomic.PACKAGE_OPD_BILL_CANCELLATION_DURING_BATCH_BILL_CANCELLATION,
+                BillTypeAtomic.PACKAGE_OPD_BILL_REFUND
+        ));
+    }
+
     private List<IpIncomeCategoryWiseRowDTO> findIpIncomeCategoryWiseRowsSingleQuery(List<BillTypeAtomic> btasOP, List<BillTypeAtomic> btasIP) {
 
         List<PaymentMethod> creditPaymentMethods = enumController.getPaymentTypeOfPaymentMethods(PaymentType.CREDIT);
@@ -2298,13 +2398,14 @@ public class InwardReportController implements Serializable {
                 + " COALESCE(i.name, refI.name, refRefI.name),"
                 + " COALESCE(c.id, refC.id, refRefC.id),"
                 + " COALESCE(c.name, refC.name, refRefC.name),"
-                + " pe.paymentMethod, b.paymentMethod"
+                + " pe.paymentMethod, b.paymentMethod, b.billTypeAtomic"
                 + ")"
                 + " from BillItem bi"
                 + " join bi.bill b"
                 + " left join bi.item i"
                 + " left join i.category c"
                 + " left join b.patientEncounter pe"
+                + " left join b.referenceBill origB"
                 + " left join bi.referanceBillItem refBi"
                 + " left join refBi.item refI"
                 + " left join refI.category refC"
@@ -2312,6 +2413,7 @@ public class InwardReportController implements Serializable {
                 + " left join refRefBi.item refRefI"
                 + " left join refRefI.category refRefC"
                 + " where b.retired = :br"
+                + " and bi.retired = :br"
                 + " and b.createdAt between :fd and :td ");
 
         Map<String, Object> m = new HashMap<>();
@@ -2323,6 +2425,8 @@ public class InwardReportController implements Serializable {
             case "IP":
                 jpql.append(" and bi.bill.billTypeAtomic in :btas ");
                 m.put("btas", btasIP);
+                jpql.append(IP_INCOME_RETURN_CANCEL_NEEDS_ENCOUNTER);
+                m.put("retCancel", BillTypeAtomic.PHARMACY_RETURN_ITEMS_AND_PAYMENTS_CANCELLATION);
 
                 if (roomCategories != null && !roomCategories.isEmpty()) {
                     jpql.append(" AND bi.bill.patientEncounter.currentPatientRoom.roomFacilityCharge.roomCategory IN :cat ");
@@ -2357,12 +2461,24 @@ public class InwardReportController implements Serializable {
                 if (!allBtas.isEmpty()) {
                     jpql.append(" and bi.bill.billTypeAtomic in :btas ");
                     m.put("btas", allBtas);
+                    jpql.append(IP_INCOME_RETURN_CANCEL_NEEDS_ENCOUNTER);
+                    m.put("retCancel", BillTypeAtomic.PHARMACY_RETURN_ITEMS_AND_PAYMENTS_CANCELLATION);
                 }
                 if (paymentType != null && !paymentType.isEmpty() && !"Any".equalsIgnoreCase(paymentType)) {
                     jpql.append(" and bi.bill.patientEncounter.paymentMethod in :pmAny ");
                     m.put("pmAny", "Credit".equals(paymentType) ? creditPaymentMethods : nonCreditPaymentMethods);
                 }
                 break;
+        }
+
+        if (btasOP != null && !btasOP.isEmpty() && !"IP".equals(visitType)) {
+            jpql.append(OPD_INCOME_SKIP_UNCOLLECTED_PREBILL_REVERSAL);
+            m.put("batchCancelTypes", Arrays.asList(
+                    BillTypeAtomic.OPD_BILL_CANCELLATION_DURING_BATCH_BILL_CANCELLATION,
+                    BillTypeAtomic.PACKAGE_OPD_BILL_CANCELLATION_DURING_BATCH_BILL_CANCELLATION));
+            m.put("preBillTypes", Arrays.asList(
+                    BillTypeAtomic.OPD_BILL_TO_COLLECT_PAYMENT_AT_CASHIER,
+                    BillTypeAtomic.PACKAGE_OPD_BILL_TO_COLLECT_PAYMENT_AT_CASHIER));
         }
 
         if (department != null) {
@@ -2414,7 +2530,8 @@ public class InwardReportController implements Serializable {
                     ? rowDto.getEncounterPaymentMethod()
                     : rowDto.getBillPaymentMethod();
 
-            if (paymentMethodForBillItem == null || paymentMethodForBillItem.getPaymentType() == PaymentType.NONE) {
+            // A row with no payment method still counts as income (#25433)
+            if (paymentMethodForBillItem != null && paymentMethodForBillItem.getPaymentType() == PaymentType.NONE) {
                 continue;
             }
 
@@ -2433,6 +2550,11 @@ public class InwardReportController implements Serializable {
                 Category categoryRef = new Category();
                 categoryRef.setId(rowDto.getCategoryId());
                 categoryRef.setName(rowDto.getCategoryName());
+                categoryRow.setCategory(categoryRef);
+            } else if (categoryRow.getCategory() == null) {
+                // Label the uncategorised row; it was blank in the table and exports
+                Category categoryRef = new Category();
+                categoryRef.setName(categoryName);
                 categoryRow.setCategory(categoryRef);
             }
 
@@ -2458,27 +2580,20 @@ public class InwardReportController implements Serializable {
                 }
             }
 
-            long countModifier = (rowDto.getBillClassType() == BillClassType.CancelledBill
-                    || rowDto.getBillClassType() == BillClassType.RefundBill) ? -1 : 1;
+            long countModifier = ipIncomeCountModifier(rowDto);
 
-            double grossValue = countModifier * Math.abs(nullSafeDouble(rowDto.getGrossValue()));
-            double hospitalFee = countModifier * Math.abs(nullSafeDouble(rowDto.getHospitalFee()));
-            double iteratingDiscount = countModifier * Math.abs(nullSafeDouble(rowDto.getDiscount()));
-            double staffFee = countModifier * Math.abs(nullSafeDouble(rowDto.getStaffFee()));
-            boolean professionalPaymentBill = rowDto.getBillType() == BillType.PaymentBill;
-            double netValue;
-            if (professionalPaymentBill) {
-                netValue = countModifier * Math.abs(nullSafeDouble(rowDto.getNetValue()));
-            } else if (withProfessionalFee) {
-                netValue = countModifier * Math.abs(nullSafeDouble(rowDto.getNetValue()));
-            } else {
-                netValue = countModifier * Math.abs(nullSafeDouble(rowDto.getNetValue()) - nullSafeDouble(rowDto.getStaffFee()));
-            }
+            double grossValue = ipIncomeSignedValue(rowDto, rowDto.getGrossValue());
+            double hospitalFee = ipIncomeSignedValue(rowDto, rowDto.getHospitalFee());
+            double iteratingDiscount = ipIncomeSignedValue(rowDto, rowDto.getDiscount());
+            double staffFee = ipIncomeSignedValue(rowDto, rowDto.getStaffFee());
+            double netValue = ipIncomeNetValue(rowDto);
 
             double sponsorDiscount = 0.0;
             double sponsorPay = 0.0;
             double patientPay = 0.0;
-            if (paymentMethodForBillItem.getPaymentType() == PaymentType.CREDIT) {
+            if (paymentMethodForBillItem == null) {
+                // no payment method: in the totals, but neither sponsor nor patient pay
+            } else if (paymentMethodForBillItem.getPaymentType() == PaymentType.CREDIT) {
                 sponsorPay = netValue;
             } else if (paymentMethodForBillItem.getPaymentType() == PaymentType.NON_CREDIT) {
                 patientPay = netValue;
@@ -2595,6 +2710,7 @@ public class InwardReportController implements Serializable {
     private void populateIpIncomeProfitMatrixAndBillDiscounts(List<IpIncomeCategoryWiseRowDTO> rows) {
         ipIncomeCashTotal = 0.0;
         ipIncomeCreditTotal = 0.0;
+        ipIncomeNoPaymentMethodTotal = 0.0;
         ipIncomeTotalBillDiscount = 0.0;
         ipIncomeBillDiscounts = new ArrayList<>();
 
@@ -2612,25 +2728,17 @@ public class InwardReportController implements Serializable {
             pm = rowDto.getEncounterPaymentMethod() != null
                     ? rowDto.getEncounterPaymentMethod()
                     : rowDto.getBillPaymentMethod();
-            if (pm == null || pm.getPaymentType() == PaymentType.NONE) {
+            if (pm != null && pm.getPaymentType() == PaymentType.NONE) {
                 continue;
             }
 
-            // ── Count modifier (cancellations/refunds subtract) ─────────────────
-            long countModifier = (rowDto.getBillClassType() == BillClassType.CancelledBill
-                    || rowDto.getBillClassType() == BillClassType.RefundBill) ? -1 : 1;
-
-            // ── Net value (same logic as summarizeBillItemsToIpIncomeCategoryWise) ──
-            boolean isProfPayment = rowDto.getBillType() == BillType.PaymentBill;
-            double netValue;
-            if (isProfPayment || withProfessionalFee) {
-                netValue = countModifier * Math.abs(nullSafeDouble(rowDto.getNetValue()));
-            } else {
-                netValue = countModifier * Math.abs(nullSafeDouble(rowDto.getNetValue()) - nullSafeDouble(rowDto.getStaffFee()));
-            }
+            // ── Net value (shared with summarizeIpIncomeCategoryWiseRows) ───────
+            double netValue = ipIncomeNetValue(rowDto);
 
             // ── Profit Matrix: Cash vs Credit ───────────────────────────────────
-            if (pm.getPaymentType() == PaymentType.NON_CREDIT) {
+            if (pm == null) {
+                ipIncomeNoPaymentMethodTotal += netValue;
+            } else if (pm.getPaymentType() == PaymentType.NON_CREDIT) {
                 ipIncomeCashTotal += netValue;
             } else if (pm.getPaymentType() == PaymentType.CREDIT) {
                 ipIncomeCreditTotal += netValue;
@@ -2644,12 +2752,8 @@ public class InwardReportController implements Serializable {
                     Map<String, Object> entry = new LinkedHashMap<>();
                     entry.put("invoiceNo", rowDto.getBillDeptId() != null
                             ? rowDto.getBillDeptId() : String.valueOf(billId));
-                    entry.put("discount", countModifier * Math.abs(billDiscount));
+                    entry.put("discount", ipIncomeSignedValue(rowDto, billDiscount));
                     billDiscountMap.put(billId, entry);
-                } else {
-                    Map<String, Object> entry = billDiscountMap.get(billId);
-                    double existing = (Double) entry.get("discount");
-                    entry.put("discount", existing + countModifier * Math.abs(billDiscount));
                 }
             }
         }
@@ -2662,6 +2766,51 @@ public class InwardReportController implements Serializable {
 
     private double nullSafeDouble(Double value) {
         return value == null ? 0.0 : value;
+    }
+
+    /**
+     * Amounts keep the sign they were saved with, as the BHT totals do.
+     * Forcing the sign from the bill class turned the porter-flow ward
+     * return (a BilledBill saved with negative values) into income
+     * (issue #21671). Professional payment bills are saved as cash out,
+     * so they still take their sign from the bill class. Refund bills do
+     * too: inpatient medicine returns (BhtIssueReturnController) save
+     * positive item values and only a negative bill total, so keeping the
+     * saved sign would add returns to income.
+     */
+    private double ipIncomeSignedValue(IpIncomeCategoryWiseRowDTO rowDto, Double value) {
+        if (InwardMedicineBillTypes.isReturnCancellation(rowDto.getBillTypeAtomic())) {
+            // The cancellation of a return adds the return back; its line carries either sign.
+            return Math.abs(nullSafeDouble(value));
+        }
+        if (rowDto.getBillType() == BillType.PaymentBill
+                || rowDto.getBillClassType() == BillClassType.RefundBill) {
+            return ipIncomeBillClassSign(rowDto) * Math.abs(nullSafeDouble(value));
+        }
+        return nullSafeDouble(value);
+    }
+
+    private double ipIncomeNetValue(IpIncomeCategoryWiseRowDTO rowDto) {
+        if (rowDto.getBillType() == BillType.PaymentBill || withProfessionalFee) {
+            return ipIncomeSignedValue(rowDto, rowDto.getNetValue());
+        }
+        return ipIncomeSignedValue(rowDto, rowDto.getNetValue()) - ipIncomeSignedValue(rowDto, rowDto.getStaffFee());
+    }
+
+    private long ipIncomeCountModifier(IpIncomeCategoryWiseRowDTO rowDto) {
+        double value = ipIncomeSignedValue(rowDto, rowDto.getNetValue());
+        if (value == 0.0) {
+            value = ipIncomeSignedValue(rowDto, rowDto.getGrossValue());
+        }
+        if (value == 0.0) {
+            return ipIncomeBillClassSign(rowDto);
+        }
+        return value < 0 ? -1 : 1;
+    }
+
+    private long ipIncomeBillClassSign(IpIncomeCategoryWiseRowDTO rowDto) {
+        return (rowDto.getBillClassType() == BillClassType.CancelledBill
+                || rowDto.getBillClassType() == BillClassType.RefundBill) ? -1 : 1;
     }
 
     public void processSurgeryCountDoctorWiseReport() {
@@ -2677,8 +2826,11 @@ public class InwardReportController implements Serializable {
                 .append(") ")
                 .append(" from BillFee b ")
                 .append(" Where b.retired = false ")
+                .append(" And b.bill.retired = false ")
                 .append(" And b.bill.billTypeAtomic = :bta ")
                 .append(" And b.bill.cancelled = false ")
+                // A cancelled professional fee bill must drop out even if its cancelled flag was not saved (#22090).
+                .append(" And not exists (select cb.id from CancelledBill cb where cb.retired = false and cb.billedBill = b.bill) ")
                 .append(" And (type(b.staff) = :doctorClass OR type(b.staff) = :consultantClass) ")
                 .append(" AND b.createdAt BETWEEN :fromDate AND :toDate ");
 
@@ -4258,7 +4410,9 @@ public class InwardReportController implements Serializable {
                 .append("pe.dateOfDischarge, ")
                 .append("pe.paymentFinalized, ")
                 .append("COALESCE(pe.netTotal, 0.0), ")
-                .append("COALESCE(pe.creditPaidAmount, 0.0), ")
+                // Placeholder: Collected is set below from the inward payment bills.
+                // PatientEncounter.creditPaidAmount is no longer written and was never shown here (#25601).
+                .append("0.0, ")
                 .append("pe.creater")
                 .append(") FROM PatientEncounter pe ");
 
@@ -5817,6 +5971,10 @@ public class InwardReportController implements Serializable {
 
     public void processSpecialtyDoctorWiseIncomeReport() {
         spcDocIncomeBillList = new ArrayList<>();
+        totalValuesSpcDocIncome = new InwardIncomeDoctorSpecialtyDTO();
+        totalValuesSpcDocIncome.setDocFee(0.0);
+        totalValuesSpcDocIncome.setHosFee(0.0);
+        totalValuesSpcDocIncome.setTotalCharge(0.0);
         Map<String, Object> params = new HashMap<>();
         StringBuilder jpql = new StringBuilder();
 
@@ -5845,7 +6003,7 @@ public class InwardReportController implements Serializable {
         }
 
         jpql.append(" from BillFee bf")
-                .append(" Where bf.retired = false ")
+                .append(" Where (bf.collectedByDoctorAtBilling = false or bf.collectedByDoctorAtBilling is null) and bf.retired = false ")
                 .append(" And bf.bill.retired=false ")
                 .append(" And bf.billItem.retired=false ")
                 .append(" And bf.bill.billTypeAtomic in :btas ")
@@ -6910,7 +7068,7 @@ public class InwardReportController implements Serializable {
         for (PatientEncounter p : patientEncounters) {
             if (p.getFinalBill() != null) {
                 netTotal += p.getFinalBill().getNetTotal();
-                netPaid += p.getPaidByCreditCompany() + p.getFinalBill().getPaidAmount();
+                netPaid += p.getFinalBill().getPaidAmount();
             }
         }
     }
@@ -7009,9 +7167,182 @@ public class InwardReportController implements Serializable {
             }
 
             creditUsed += p.getCreditUsedAmount();
-            creditPaid += p.getPaidByCreditCompany();
+            // Company money is already in the final bill's paid amount (#26152); the old
+            // encounter field it was read from is no longer written.
             calTotal += p.getTransTotal();
         }
+        rebuildPaidCaches();
+    }
+
+    /** The row list the paid figures below were last built for. */
+    private List<PatientEncounter> paidCachesBuiltFor;
+
+    private void rebuildPaidCaches() {
+        paidCachesBuiltFor = patientEncounters;
+        loadCcPaidForRows();
+        loadPatientPaidForRows();
+    }
+
+    /**
+     * Rebuilds the paid figures when another action of this session bean has
+     * replaced the row list since they were built, so the Discharge Detail
+     * columns and footers never show figures of an earlier list.
+     */
+    private void ensurePaidCaches() {
+        if (paidCachesBuiltFor != patientEncounters) {
+            rebuildPaidCaches();
+        }
+    }
+
+    private final Map<Long, Double> patientPaidByEncounterId = new HashMap<>();
+    private double patientPaidTotal;
+    private double dueTotal;
+
+    /**
+     * Patient paid per admission for the Discharge Detail page (#25601): the
+     * sum of non-retired InwardPaymentBill bills that are not the Credit
+     * method (cancellations and refunds are negative), floored at 0. Same rule
+     * as CreditCompanyDueController.putPatientPaid. One grouped query per 500
+     * admissions. Also computes the due totals (needs the company paid figure).
+     */
+    private void loadPatientPaidForRows() {
+        patientPaidByEncounterId.clear();
+        patientPaidTotal = 0;
+        dueTotal = 0;
+        if (patientEncounters == null) {
+            return;
+        }
+        List<Long> encounterIds = new ArrayList<>();
+        for (PatientEncounter p : patientEncounters) {
+            if (p != null && p.getId() != null && !encounterIds.contains(p.getId())) {
+                encounterIds.add(p.getId());
+            }
+        }
+        for (int from = 0; from < encounterIds.size(); from += 500) {
+            String jpql = "SELECT b.patientEncounter.id, SUM(b.netTotal) FROM Bill b"
+                    + " WHERE b.retired = false"
+                    + " AND b.billType = :btp"
+                    + " AND b.paymentMethod <> :pm"
+                    + " AND b.patientEncounter.id IN :ids"
+                    + " GROUP BY b.patientEncounter.id";
+            Map<String, Object> params = new HashMap<>();
+            params.put("btp", BillType.InwardPaymentBill);
+            params.put("pm", PaymentMethod.Credit);
+            params.put("ids", new ArrayList<>(encounterIds.subList(from, Math.min(from + 500, encounterIds.size()))));
+            List<Object[]> rows = getBillFacade().findAggregates(jpql, params);
+            if (rows == null) {
+                continue;
+            }
+            for (Object[] row : rows) {
+                double v = row[1] == null ? 0.0 : ((Number) row[1]).doubleValue();
+                patientPaidByEncounterId.put((Long) row[0], Math.max(0.0, v));
+            }
+        }
+        for (PatientEncounter p : patientEncounters) {
+            if (p == null) {
+                continue;
+            }
+            patientPaidTotal += getPatientPaidForRow(p);
+            dueTotal += getDueForRow(p);
+        }
+    }
+
+    /** Patient paid for one row of the Discharge Detail page. */
+    public double getPatientPaidForRow(PatientEncounter p) {
+        if (p == null || p.getId() == null) {
+            return 0.0;
+        }
+        ensurePaidCaches();
+        Double v = patientPaidByEncounterId.get(p.getId());
+        return v == null ? 0.0 : v;
+    }
+
+    /** Due for one row: final bill net total less patient paid and company paid. */
+    public double getDueForRow(PatientEncounter p) {
+        if (p == null || p.getFinalBill() == null) {
+            return 0.0;
+        }
+        return p.getFinalBill().getNetTotal() - (getPatientPaidForRow(p) + getCcPaidForRow(p));
+    }
+
+    public double getPatientPaidTotal() {
+        ensurePaidCaches();
+        return patientPaidTotal;
+    }
+
+    public double getDueTotal() {
+        ensurePaidCaches();
+        return dueTotal;
+    }
+
+    private final Map<Long, Double> ccPaidByEncounterId = new HashMap<>();
+    private double ccPaidTotal;
+
+    /**
+     * Amount the credit companies have paid, per admission, for the Discharge
+     * Detail page (#25601): the sum of the non-cancelled commitment bills'
+     * settledAmountBySponsor, or the final bill's own figure when the admission
+     * has no commitment bills. One grouped query per 500 final bills.
+     */
+    private void loadCcPaidForRows() {
+        ccPaidByEncounterId.clear();
+        ccPaidTotal = 0;
+        if (patientEncounters == null) {
+            return;
+        }
+        Map<Long, Double> paidByFinalBillId = new HashMap<>();
+        List<Long> finalBillIds = new ArrayList<>();
+        for (PatientEncounter p : patientEncounters) {
+            if (p != null && p.getFinalBill() != null && p.getFinalBill().getId() != null
+                    && !finalBillIds.contains(p.getFinalBill().getId())) {
+                finalBillIds.add(p.getFinalBill().getId());
+            }
+        }
+        for (int from = 0; from < finalBillIds.size(); from += 500) {
+            String jpql = "SELECT c.referenceBill.id, SUM(c.settledAmountBySponsor) FROM Bill c"
+                    + " WHERE c.billTypeAtomic = :bta"
+                    + " AND c.referenceBill.id IN :fbIds"
+                    + " AND c.cancelled = false"
+                    + " AND c.retired = false"
+                    + " GROUP BY c.referenceBill.id";
+            Map<String, Object> params = new HashMap<>();
+            params.put("bta", BillTypeAtomic.INWARD_FINAL_BILL_PAYMENT_BY_CREDIT_COMPANY);
+            params.put("fbIds", new ArrayList<>(finalBillIds.subList(from, Math.min(from + 500, finalBillIds.size()))));
+            List<Object[]> rows = getBillFacade().findAggregates(jpql, params);
+            if (rows == null) {
+                continue;
+            }
+            for (Object[] row : rows) {
+                paidByFinalBillId.put((Long) row[0], row[1] == null ? 0.0 : ((Number) row[1]).doubleValue());
+            }
+        }
+        for (PatientEncounter p : patientEncounters) {
+            if (p == null || p.getId() == null) {
+                continue;
+            }
+            double v = 0.0;
+            if (p.getFinalBill() != null) {
+                Double fromCommitments = paidByFinalBillId.get(p.getFinalBill().getId());
+                v = fromCommitments != null ? fromCommitments : p.getFinalBill().getSettledAmountBySponsor();
+            }
+            ccPaidByEncounterId.put(p.getId(), v);
+            ccPaidTotal += v;
+        }
+    }
+
+    /** Company paid for one row of the Discharge Detail page. */
+    public double getCcPaidForRow(PatientEncounter p) {
+        if (p == null || p.getId() == null) {
+            return 0.0;
+        }
+        ensurePaidCaches();
+        Double v = ccPaidByEncounterId.get(p.getId());
+        return v == null ? 0.0 : v;
+    }
+
+    public double getCcPaidTotal() {
+        ensurePaidCaches();
+        return ccPaidTotal;
     }
 
     public void calTotalDischargedNoChanges() {
@@ -7036,7 +7367,13 @@ public class InwardReportController implements Serializable {
                 if (bi.getInwardChargeType() == InwardChargeType.VAT) {
                     p.getFinalBill().setVat(bi.getNetValue() + p.getFinalBill().getVat());
                 }
-                if (bi.getInwardChargeType() != InwardChargeType.VAT && bi.getInwardChargeType() != InwardChargeType.Medicine) {
+                // Computed VAT line (#25766): its amount is on the item (Bill.vat stays 0), so it adds to the VAT without touching the header VAT twice.
+                if (bi.getInwardChargeType() == InwardChargeType.ComputedVAT) {
+                    p.getFinalBill().setVat(bi.getVat() + p.getFinalBill().getVat());
+                }
+                if (bi.getInwardChargeType() != InwardChargeType.VAT
+                        && bi.getInwardChargeType() != InwardChargeType.ComputedVAT
+                        && bi.getInwardChargeType() != InwardChargeType.Medicine) {
                     p.getFinalBill().setVatCalulatedAmount(bi.getNetValue() + p.getFinalBill().getVatCalulatedAmount());
                 }
             }
@@ -7507,7 +7844,7 @@ public class InwardReportController implements Serializable {
                 + "from BillFee bf "
                 + "join bf.billItem.item.category as category "
                 + "join bf.bill.patientEncounter as pe "
-                + "where "
+                + "where (bf.collectedByDoctorAtBilling = false or bf.collectedByDoctorAtBilling is null) and "
                 + "pe is not null and "
                 + "bf.bill.billType=:billType and "
                 + "pe.dateOfDischarge between :fd and :td ";
@@ -7562,7 +7899,7 @@ public class InwardReportController implements Serializable {
                 + " sum(bf.feeMargin),"
                 + " sum(bf.feeGrossValue),"
                 + " sum(bf.feeValue)"
-                + " from BillFee bf where"
+                + " from BillFee bf where (bf.collectedByDoctorAtBilling = false or bf.collectedByDoctorAtBilling is null) and"
                 + " bf.bill.patientEncounter is not null"
                 + " and bf.bill.patientEncounter.discharged=true ";
 
@@ -8830,6 +9167,14 @@ public class InwardReportController implements Serializable {
         this.roomCategories = roomCategories;
     }
 
+    public double getIpIncomeNoPaymentMethodTotal() {
+        return ipIncomeNoPaymentMethodTotal;
+    }
+
+    public void setIpIncomeNoPaymentMethodTotal(double ipIncomeNoPaymentMethodTotal) {
+        this.ipIncomeNoPaymentMethodTotal = ipIncomeNoPaymentMethodTotal;
+    }
+
     public double getIpIncomeCashTotal() {
         return ipIncomeCashTotal;
     }
@@ -9454,7 +9799,7 @@ public class InwardReportController implements Serializable {
                 i41.setCellValue("Report Type");
                 i41.setCellStyle(infoLabelStyle);
                 Cell i42 = info4.createCell(1);
-                i42.setCellValue(reportType != null ? reportType : "");
+                i42.setCellValue(getIpIncomeReportTypeLabel());
                 i42.setCellStyle(infoValueStyle);
 
                 rowNum++;
@@ -9592,8 +9937,11 @@ public class InwardReportController implements Serializable {
                 pmh1.setCellValue("Credit");
                 pmh1.setCellStyle(headerStyle);
                 Cell pmh2 = pmHeader.createCell(2);
-                pmh2.setCellValue("Total");
+                pmh2.setCellValue("No payment method");
                 pmh2.setCellStyle(headerStyle);
+                Cell pmh3 = pmHeader.createCell(3);
+                pmh3.setCellValue("Total");
+                pmh3.setCellStyle(headerStyle);
 
                 Row pmData = sheet.createRow(rowNum++);
                 Cell pm1 = pmData.createCell(0);
@@ -9603,8 +9951,11 @@ public class InwardReportController implements Serializable {
                 pm2.setCellValue(ipIncomeCreditTotal);
                 pm2.setCellStyle(numberStyle);
                 Cell pm3 = pmData.createCell(2);
-                pm3.setCellValue(ipIncomeCashTotal + ipIncomeCreditTotal);
+                pm3.setCellValue(ipIncomeNoPaymentMethodTotal);
                 pm3.setCellStyle(numberStyle);
+                Cell pm4 = pmData.createCell(3);
+                pm4.setCellValue(ipIncomeCashTotal + ipIncomeCreditTotal + ipIncomeNoPaymentMethodTotal);
+                pm4.setCellStyle(numberStyle);
 
                 rowNum += 2;
 
@@ -9723,8 +10074,9 @@ public class InwardReportController implements Serializable {
         ExternalContext externalContext = context.getExternalContext();
         HttpServletResponse response = (HttpServletResponse) externalContext.getResponse();
 
-        SimpleDateFormat sdf = new SimpleDateFormat("dd MMM yyyy");
-        SimpleDateFormat sdt = new SimpleDateFormat("dd MMM yyyy HH:mm");
+        String longDateTimeFormat = sessionController.getApplicationPreference().getLongDateTimeFormat();
+        SimpleDateFormat sdt = new SimpleDateFormat(longDateTimeFormat != null && !longDateTimeFormat.trim().isEmpty()
+                ? longDateTimeFormat : "dd MMM yyyy HH:mm");
         String dates = CommonFunctions.dateRangeForFileName(
                 fromDate, toDate,
                 sessionController.getApplicationPreference().getLongDateFormat());
@@ -9740,6 +10092,11 @@ public class InwardReportController implements Serializable {
             try (ByteArrayOutputStream baos = new ByteArrayOutputStream()) {
                 Document document = new Document(com.lowagie.text.PageSize.A4.rotate(), 18, 18, 24, 18);
                 com.lowagie.text.pdf.PdfWriter.getInstance(document, baos);
+                com.lowagie.text.HeaderFooter pageFooter = new com.lowagie.text.HeaderFooter(
+                        new Phrase("Page ", FontFactory.getFont(FontFactory.HELVETICA, 8)), true);
+                pageFooter.setAlignment(Element.ALIGN_RIGHT);
+                pageFooter.setBorder(com.lowagie.text.Rectangle.NO_BORDER);
+                document.setFooter(pageFooter);
                 document.open();
 
                 String institutionName = sessionController.getInstitution() != null
@@ -9756,7 +10113,9 @@ public class InwardReportController implements Serializable {
                 p2.setAlignment(Element.ALIGN_CENTER);
                 document.add(p2);
 
-                Paragraph p3 = new Paragraph("Generated Date : " + sdf.format(new Date()),
+                Paragraph p3 = new Paragraph("Generated : " + sdt.format(new Date())
+                        + (sessionController.getLoggedUser() != null && sessionController.getLoggedUser().getWebUserPerson() != null
+                        ? "   |   By : " + sessionController.getLoggedUser().getWebUserPerson().getName() : ""),
                         FontFactory.getFont(FontFactory.HELVETICA, 10));
                 p3.setAlignment(Element.ALIGN_CENTER);
                 document.add(p3);
@@ -9778,9 +10137,13 @@ public class InwardReportController implements Serializable {
 
                 java.awt.Color totalBg = new java.awt.Color(255, 242, 204);
 
+                java.awt.Color categoryBg = new java.awt.Color(240, 247, 245);
+                com.lowagie.text.Font categoryFont = FontFactory.getFont(FontFactory.HELVETICA_BOLD, 8);
+                boolean detailReport = isIpIncomeDetailBundle();
+
                 String[] headers = {
                     "Group Name",
-                    "Qty",
+                    "Quantity",
                     "Base Price",
                     "Discount",
                     "Sponsor Discount",
@@ -9802,29 +10165,56 @@ public class InwardReportController implements Serializable {
                     cell.setPaddingRight(4f);
                     table.addCell(cell);
                 }
+                // Repeat the column headings on every page of a long report
+                table.setHeaderRows(1);
+
+                if (bundle.getReportTemplateRows().isEmpty()) {
+                    PdfPCell emptyCell = new PdfPCell(new Phrase("No records found", cellFont));
+                    emptyCell.setColspan(headers.length);
+                    emptyCell.setHorizontalAlignment(Element.ALIGN_CENTER);
+                    emptyCell.setPadding(6f);
+                    table.addCell(emptyCell);
+                }
 
                 for (ReportTemplateRow row : bundle.getReportTemplateRows()) {
                     String groupName = "";
-                    if (row.getCategory() != null && row.getItem() == null) {
+                    boolean categoryRow = row.getCategory() != null && row.getItem() == null;
+                    if (categoryRow) {
                         groupName = row.getCategory().getName();
                     } else if (row.getItem() != null) {
                         groupName = row.getItem().getName();
                     }
 
-                    addPdfCell(table, groupName, cellFont, Element.ALIGN_LEFT, null);
-                    addPdfCell(table, String.valueOf(row.getItemCount() != null ? row.getItemCount() : 0), cellFont, Element.ALIGN_RIGHT, null);
-                    addPdfCell(table, String.format("%,.2f", row.getItemTotal() != null ? row.getItemTotal() : 0.0), cellFont, Element.ALIGN_RIGHT, null);
-                    addPdfCell(table, String.format("%,.2f", row.getItemDiscountAmount() != null ? row.getItemDiscountAmount() : 0.0), cellFont, Element.ALIGN_RIGHT, null);
-                    addPdfCell(table, String.format("%,.2f", row.getItemDiscount() != null ? row.getItemDiscount() : 0.0), cellFont, Element.ALIGN_RIGHT, null);
-                    addPdfCell(table, String.format("%,.2f", row.getItemHospitalFee() != null ? row.getItemHospitalFee() : 0.0), cellFont, Element.ALIGN_RIGHT, null);
-                    addPdfCell(table, String.format("%,.2f", row.getRowValueIn() != null ? row.getRowValueIn() : 0.0), cellFont, Element.ALIGN_RIGHT, null);
-                    addPdfCell(table, String.format("%,.2f", row.getRowValueOut() != null ? row.getRowValueOut() : 0.0), cellFont, Element.ALIGN_RIGHT, null);
-                    addPdfCell(table, String.format("%,.2f", row.getItemProfessionalFee() != null ? row.getItemProfessionalFee() : 0.0), cellFont, Element.ALIGN_RIGHT, null);
-                    addPdfCell(table, String.format("%,.2f", row.getItemNetTotal() != null ? row.getItemNetTotal() : 0.0), cellFont, Element.ALIGN_RIGHT, null);
+                    // Detail report: category rows are sub-headings, items are indented under them
+                    boolean headingRow = detailReport && categoryRow;
+                    com.lowagie.text.Font rowFont = headingRow ? categoryFont : cellFont;
+                    java.awt.Color rowBg = headingRow ? categoryBg : null;
+
+                    PdfPCell nameCell = new PdfPCell(new Phrase(groupName != null ? groupName : "", rowFont));
+                    nameCell.setHorizontalAlignment(Element.ALIGN_LEFT);
+                    nameCell.setVerticalAlignment(Element.ALIGN_MIDDLE);
+                    nameCell.setPaddingTop(5f);
+                    nameCell.setPaddingBottom(5f);
+                    nameCell.setPaddingLeft(detailReport && !categoryRow ? 16f : 4f);
+                    nameCell.setPaddingRight(4f);
+                    if (rowBg != null) {
+                        nameCell.setBackgroundColor(rowBg);
+                    }
+                    table.addCell(nameCell);
+
+                    addPdfCell(table, String.format("%,d", row.getItemCount() != null ? row.getItemCount() : 0L), rowFont, Element.ALIGN_RIGHT, rowBg);
+                    addPdfCell(table, String.format("%,.2f", row.getItemTotal() != null ? row.getItemTotal() : 0.0), rowFont, Element.ALIGN_RIGHT, rowBg);
+                    addPdfCell(table, String.format("%,.2f", row.getItemDiscountAmount() != null ? row.getItemDiscountAmount() : 0.0), rowFont, Element.ALIGN_RIGHT, rowBg);
+                    addPdfCell(table, String.format("%,.2f", row.getItemDiscount() != null ? row.getItemDiscount() : 0.0), rowFont, Element.ALIGN_RIGHT, rowBg);
+                    addPdfCell(table, String.format("%,.2f", row.getItemHospitalFee() != null ? row.getItemHospitalFee() : 0.0), rowFont, Element.ALIGN_RIGHT, rowBg);
+                    addPdfCell(table, String.format("%,.2f", row.getRowValueIn() != null ? row.getRowValueIn() : 0.0), rowFont, Element.ALIGN_RIGHT, rowBg);
+                    addPdfCell(table, String.format("%,.2f", row.getRowValueOut() != null ? row.getRowValueOut() : 0.0), rowFont, Element.ALIGN_RIGHT, rowBg);
+                    addPdfCell(table, String.format("%,.2f", row.getItemProfessionalFee() != null ? row.getItemProfessionalFee() : 0.0), rowFont, Element.ALIGN_RIGHT, rowBg);
+                    addPdfCell(table, String.format("%,.2f", row.getItemNetTotal() != null ? row.getItemNetTotal() : 0.0), rowFont, Element.ALIGN_RIGHT, rowBg);
                 }
 
                 addPdfCell(table, "Total", totalFont, Element.ALIGN_LEFT, totalBg);
-                addPdfCell(table, String.valueOf(bundle.getCount() != null ? bundle.getCount() : 0), totalFont, Element.ALIGN_RIGHT, totalBg);
+                addPdfCell(table, String.format("%,d", bundle.getCount() != null ? bundle.getCount() : 0L), totalFont, Element.ALIGN_RIGHT, totalBg);
                 addPdfCell(table, String.format("%,.2f", bundle.getGrossTotal() != null ? bundle.getGrossTotal() : 0.0), totalFont, Element.ALIGN_RIGHT, totalBg);
                 addPdfCell(table, String.format("%,.2f", bundle.getDiscount() != null ? bundle.getDiscount() : 0.0), totalFont, Element.ALIGN_RIGHT, totalBg);
                 addPdfCell(table, String.format("%,.2f", 0.0), totalFont, Element.ALIGN_RIGHT, totalBg);
@@ -9839,19 +10229,21 @@ public class InwardReportController implements Serializable {
                 // ===== Profit Matrix =====
                 document.add(buildSectionTitle("Profit Matrix"));
 
-                PdfPTable pmTable = new PdfPTable(3);
+                PdfPTable pmTable = new PdfPTable(4);
                 pmTable.setWidthPercentage(60);
                 pmTable.setHorizontalAlignment(Element.ALIGN_CENTER);
                 pmTable.setSpacingBefore(5);
-                pmTable.setWidths(new float[]{1f, 1f, 1f});
+                pmTable.setWidths(new float[]{1f, 1f, 1f, 1f});
 
                 addPdfHeaderCell(pmTable, "Cash");
                 addPdfHeaderCell(pmTable, "Credit");
+                addPdfHeaderCell(pmTable, "No payment method");
                 addPdfHeaderCell(pmTable, "Total");
 
                 addPdfCell(pmTable, String.format("%,.2f", ipIncomeCashTotal), cellFont, Element.ALIGN_RIGHT, null);
                 addPdfCell(pmTable, String.format("%,.2f", ipIncomeCreditTotal), cellFont, Element.ALIGN_RIGHT, null);
-                addPdfCell(pmTable, String.format("%,.2f", ipIncomeCashTotal + ipIncomeCreditTotal), cellFont, Element.ALIGN_RIGHT, null);
+                addPdfCell(pmTable, String.format("%,.2f", ipIncomeNoPaymentMethodTotal), cellFont, Element.ALIGN_RIGHT, null);
+                addPdfCell(pmTable, String.format("%,.2f", ipIncomeCashTotal + ipIncomeCreditTotal + ipIncomeNoPaymentMethodTotal), cellFont, Element.ALIGN_RIGHT, null);
 
                 document.add(pmTable);
 
@@ -9929,22 +10321,75 @@ public class InwardReportController implements Serializable {
     }
 
     private PdfPTable buildIpIncomeCategoryWisePdfInfoTable(SimpleDateFormat sdt) throws DocumentException {
-        PdfPTable info = new PdfPTable(2);
-        info.setWidthPercentage(65);
+        PdfPTable info = new PdfPTable(4);
+        info.setWidthPercentage(90);
         info.setHorizontalAlignment(Element.ALIGN_CENTER);
         info.setSpacingBefore(8);
         info.setSpacingAfter(12);
-        info.setWidths(new float[]{1f, 2f});
+        info.setWidths(new float[]{1f, 2f, 1f, 2f});
 
+        addPdfInfoCell(info, "From Date:", fromDate != null ? sdt.format(fromDate) : "-");
+        addPdfInfoCell(info, "To Date:", toDate != null ? sdt.format(toDate) : "-");
         addPdfInfoCell(info, "Institution:", institution != null ? institution.getName() : "All");
         addPdfInfoCell(info, "Site:", site != null ? site.getName() : "All");
         addPdfInfoCell(info, "Department:", department != null ? department.getName() : "All");
         addPdfInfoCell(info, "Service Group:", category != null ? category.getName() : "All");
-        addPdfInfoCell(info, "Report Type:", reportType != null ? reportType : "");
-        addPdfInfoCell(info, "From Date:", fromDate != null ? sdt.format(fromDate) : "-");
-        addPdfInfoCell(info, "To Date:", toDate != null ? sdt.format(toDate) : "-");
+        addPdfInfoCell(info, "Visit Type:", getIpIncomeVisitTypeLabel());
+        addPdfInfoCell(info, "Payment Type:", getIpIncomePaymentTypeLabel());
+        addPdfInfoCell(info, "Professional Fee:", getIpIncomeProfessionalFeeLabel());
+        addPdfInfoCell(info, "Report Type:", getIpIncomeReportTypeLabel());
+        if ("IP".equals(ipIncomeAppliedVisitType)) {
+            addPdfInfoCell(info, "Admission Types:", getIpIncomeAdmissionTypesLabel());
+            addPdfInfoCell(info, "Room Categories:", getIpIncomeRoomCategoriesLabel());
+        }
 
         return info;
+    }
+
+    public String getIpIncomeVisitTypeLabel() {
+        if ("OP".equals(ipIncomeAppliedVisitType)) {
+            return "Out Patients (OP)";
+        }
+        if ("IP".equals(ipIncomeAppliedVisitType)) {
+            return "In Patients (IP)";
+        }
+        return "Any";
+    }
+
+    public String getIpIncomePaymentTypeLabel() {
+        if ("Credit".equals(ipIncomeAppliedPaymentType)) {
+            return "Credit";
+        }
+        if ("NonCredit".equals(ipIncomeAppliedPaymentType)) {
+            return "Non Credit";
+        }
+        return "Any";
+    }
+
+    public String getIpIncomeProfessionalFeeLabel() {
+        return ipIncomeAppliedWithProfessionalFee ? "With Professional Fee" : "Without Professional Fee";
+    }
+
+    public String getIpIncomeReportTypeLabel() {
+        if (isIpIncomeDetailBundle()) {
+            return "Detail";
+        }
+        if (isIpIncomeSummaryBundle()) {
+            return "Summary";
+        }
+        return "";
+    }
+
+    public String getIpIncomeAppliedVisitType() {
+        return ipIncomeAppliedVisitType;
+    }
+
+    public String getIpIncomeAdmissionTypesLabel() {
+        return ipIncomeAppliedAdmissionTypesLabel != null ? ipIncomeAppliedAdmissionTypesLabel : "All";
+    }
+
+    public String getIpIncomeRoomCategoriesLabel() {
+        return ipIncomeAppliedRoomCategoriesLabel != null ? ipIncomeAppliedRoomCategoriesLabel : "All";
     }
 
     private void addPdfInfoCell(PdfPTable table, String label, String value) {

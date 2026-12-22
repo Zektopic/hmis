@@ -26,6 +26,7 @@ import com.divudi.core.entity.BillItem;
 import com.divudi.core.entity.BilledBill;
 import com.divudi.core.entity.CancelledBill;
 import com.divudi.core.entity.Department;
+import com.divudi.core.entity.PatientEncounter;
 import com.divudi.core.entity.Institution;
 import com.divudi.core.entity.Payment;
 import com.divudi.core.entity.WebUser;
@@ -74,6 +75,8 @@ public class CashRecieveBillController implements Serializable {
     private PaymentFacade paymentFacade;
     @EJB
     private CreditBean creditBean;
+    @EJB
+    private com.divudi.service.CreditCompanyClaimService creditCompanyClaimService;
     @EJB
     private PatientEncounterFacade patientEncounterFacade;
     @EJB
@@ -307,17 +310,24 @@ public class CashRecieveBillController implements Serializable {
         makeNull();
         setCreditCompany(ins);
         if (ins == null) {
+            JsfUtil.addErrorMessage("Please select a credit company");
             return;
         }
         getCurrent().setCreditCompany(ins);
         List<Bill> list = getCreditBean().getUnpaidInwardCCBills(ins, inwardCCFromDate, inwardCCToDate);
         for (Bill b : list) {
-            getCurrentBillItem().setReferenceBill(b);
-            selectBillListener();
-            if (getCurrentBillItem().getNetValue() == 0.0) {
+            // A credit company bill's stored balance stays 0 until its first receive, so the
+            // due is net total less paid amount, as on Inward Payment by BHT (#25561).
+            double outstanding = b.getNetTotal() - b.getPaidAmount();
+            if (outstanding <= 0.01) {
                 continue;
             }
+            getCurrentBillItem().setReferenceBill(b);
+            getCurrentBillItem().setNetValue(outstanding);
             addToBill();
+        }
+        if (getBillItems().isEmpty()) {
+            JsfUtil.addErrorMessage("No due bills for this credit company in the selected dates");
         }
         calTotal();
     }
@@ -350,6 +360,25 @@ public class CashRecieveBillController implements Serializable {
 ////            return;
 //        }
         calTotal();
+    }
+
+    /**
+     * Re-checks each amount against the bill's current due, which includes approved
+     * write-offs, since a payment or write-off may have been recorded for the same bill
+     * after this page loaded it (#25467, #25847).
+     */
+    private boolean isEachAmountWithinCurrentDue() {
+        for (BillItem item : getBillItems()) {
+            double due = getReferenceBallance(item);
+            if (item.getNetValue() - due > 0.01) {
+                JsfUtil.addErrorMessage(String.format("Bill %s: paying %.2f is more than its current due of %.2f. "
+                        + "It may have been paid or written off since this page was opened. Please start a new bill.",
+                        item.getReferenceBill() != null ? item.getReferenceBill().getDeptId() : "",
+                        item.getNetValue(), due));
+                return false;
+            }
+        }
+        return true;
     }
 
     private boolean isPaidAmountOk(BillItem tmp) {
@@ -397,16 +426,8 @@ public class CashRecieveBillController implements Serializable {
 
         Bill referenceBill = billItem.getReferenceBill();
 
-        // For Credit payment method bills, use the updated balance field directly
-        // This ensures we get the accurate balance after individual bill cancellations
         if (referenceBill.getPaymentMethod() == PaymentMethod.Credit) {
-            // The balance field is automatically maintained during cancellations
-            // and represents the current due amount
-            double currentBalance = Math.abs(referenceBill.getBalance());
-
-            // Additional validation: ensure balance doesn't exceed original amount
-            double originalAmount = Math.abs(referenceBill.getNetTotal() + referenceBill.getVat());
-            return Math.min(currentBalance, originalAmount);
+            return creditBillDue(referenceBill);
         }
 
         // For non-Credit bills, use the original calculation method
@@ -430,16 +451,8 @@ public class CashRecieveBillController implements Serializable {
             return 0.0;
         }
 
-        // For Credit payment method bills, use the updated balance field directly
-        // This ensures we get the accurate balance after individual bill cancellations
         if (bill.getPaymentMethod() == PaymentMethod.Credit) {
-            // The balance field is automatically maintained during cancellations
-            // and represents the current due amount
-            double currentBalance = Math.abs(bill.getBalance());
-
-            // Additional validation: ensure balance doesn't exceed original amount
-            double originalAmount = Math.abs(bill.getNetTotal() + bill.getVat());
-            return Math.min(currentBalance, originalAmount);
+            return creditBillDue(bill);
         }
 
         // For non-Credit bills, use the original calculation method
@@ -448,6 +461,35 @@ public class CashRecieveBillController implements Serializable {
         double paidAmt = Math.abs(getCreditBean().getTotalCreditSettledAmount(bill));
         double balance = neTotal - (paidAmt + refAmount);
         return balance;
+    }
+
+    /**
+     * Due on a credit bill: net total - refunds - settlements (#25467), the same
+     * rule as OPD Due Search (CreditBean, #25463). Refunds and settlements are
+     * recorded on the credit bill itself, so the stored balance is not read; it
+     * can be out of step on older bills. The value is queried from the database,
+     * bypassing the cache, so a payment taken since this page opened counts.
+     */
+    private double creditBillDue(Bill bill) {
+        double due;
+        if (bill.getId() == null) {
+            due = bill.getNetTotal() - (bill.getRefundAmount() + bill.getPaidAmount() + bill.getWrittenOffAmount());
+        } else {
+            String jpql = "select b.netTotal - (coalesce(b.refundAmount,0) + coalesce(b.paidAmount,0) + coalesce(b.writtenOffAmount,0)) "
+                    + "from Bill b where b.id = :id";
+            Map<String, Object> params = new HashMap<>();
+            params.put("id", bill.getId());
+            due = getBillFacade().findDoubleByJpql(jpql, params, true);
+        }
+        return Math.max(0, due);
+    }
+
+    private Bill freshBill(Bill bill) {
+        if (bill == null || bill.getId() == null) {
+            return bill;
+        }
+        Bill fresh = getBillFacade().find(bill.getId());
+        return fresh != null ? fresh : bill;
     }
 
     private double getReferenceBhtBallance(BillItem billItem) {
@@ -714,7 +756,7 @@ public class CashRecieveBillController implements Serializable {
         }
         n = 0.0;
         index = 0;
-        for (BillItem b : selectedBillItems) {
+        for (BillItem b : getSelectedBillItems()) {
             b.setSearialNo(index++);
             n += b.getNetValue();
         }
@@ -876,7 +918,7 @@ public class CashRecieveBillController implements Serializable {
         double n = 0.0;
 //        //// // System.out.println("getBillItems().size() = " + getBillItems().size());
 //        //// // System.out.println("getSelectedBillItems().size() = " + getSelectedBillItems().size());
-        for (BillItem b : selectedBillItems) {
+        for (BillItem b : getSelectedBillItems()) {
 //            //// // System.out.println("b.getNetValue() = " + b.getNetValue());
 //            //// // System.out.println("b.getSearialNo() = " + b.getSearialNo());
             n += b.getNetValue();
@@ -887,7 +929,7 @@ public class CashRecieveBillController implements Serializable {
 
     public void calulateTotalForSettlingCreditForOpdPackageBills() {
         double n = 0.0;
-        for (BillItem b : selectedBillItems) {
+        for (BillItem b : getSelectedBillItems()) {
             n += b.getNetValue();
         }
         getCurrent().setNetTotal(n);
@@ -895,7 +937,7 @@ public class CashRecieveBillController implements Serializable {
 
     public void calulateTotalForSettlingCreditForOpdBatchBills() {
         double n = 0.0;
-        for (BillItem b : selectedBillItems) {
+        for (BillItem b : getSelectedBillItems()) {
             n += b.getNetValue();
         }
         getCurrent().setNetTotal(n);
@@ -903,7 +945,7 @@ public class CashRecieveBillController implements Serializable {
 
     public void calulateTotalForSettlingCreditForInwardCreditCompanyPaymentBills() {
         double n = 0.0;
-        for (BillItem b : selectedBillItems) {
+        for (BillItem b : getSelectedBillItems()) {
             n += b.getNetValue();
         }
         getCurrent().setNetTotal(n);
@@ -913,7 +955,7 @@ public class CashRecieveBillController implements Serializable {
         double n = 0.0;
 //        //// // System.out.println("getBillItems().size() = " + getBillItems().size());
 //        //// // System.out.println("getSelectedBillItems().size() = " + getSelectedBillItems().size());
-        for (BillItem b : selectedBillItems) {
+        for (BillItem b : getSelectedBillItems()) {
 //            //// // System.out.println("b.getNetValue() = " + b.getNetValue());
 //            //// // System.out.println("b.getSearialNo() = " + b.getSearialNo());
             n += b.getNetValue();
@@ -1150,6 +1192,10 @@ public class CashRecieveBillController implements Serializable {
             return;
         }
 
+        if (!isEachAmountWithinCurrentDue()) {
+            return;
+        }
+
         String deptId = billNumberBean.departmentBillNumberGeneratorYearly(sessionController.getDepartment(), BillTypeAtomic.OPD_CREDIT_COMPANY_PAYMENT_RECEIVED);
         calulateTotalForSettlingCreditForOpdPackageBills();
         getBillBean().setPaymentMethodData(getCurrent(), getCurrent().getPaymentMethod(), getPaymentMethodData());
@@ -1230,6 +1276,10 @@ public class CashRecieveBillController implements Serializable {
 
         if (totalSettlementAmount <= 0) {
             JsfUtil.addErrorMessage("Cannot settle bills with zero total amount. Total settlement amount must be greater than zero.");
+            return;
+        }
+
+        if (!isEachAmountWithinCurrentDue()) {
             return;
         }
 
@@ -1343,6 +1393,12 @@ public class CashRecieveBillController implements Serializable {
             return;
         }
 
+        // The dues were read when the bills were loaded; another user may have received some
+        // since. Check against the database before any number or record is created (#25561).
+        if (isBhtOverPayment(getBillItems())) {
+            return;
+        }
+
         String deptId = billNumberBean.departmentBillNumberGeneratorYearly(sessionController.getDepartment(), BillTypeAtomic.INPATIENT_CREDIT_COMPANY_PAYMENT_RECEIVED);
         calulateTotalForSettlingCreditForInwardCreditCompanyPaymentBills();
         getBillBean().setPaymentMethodData(getCurrent(), getCurrent().getPaymentMethod(), getPaymentMethodData());
@@ -1378,9 +1434,9 @@ public class CashRecieveBillController implements Serializable {
             } else {
                 getBillItemFacade().edit(savingBillItem);
             }
-            getBillBean().updateInwardDipositList(savingBillItem.getPatientEncounter(), getCurrent());
             updateReferenceBht(savingBillItem);
         }
+        linkToFinalBillsOrWarn(getCurrent(), getBillItems());
         paymentService.createPayment(current, getPaymentMethodData());
         JsfUtil.addSuccessMessage("Bill Saved");
         recreateModel();
@@ -1733,7 +1789,7 @@ public class CashRecieveBillController implements Serializable {
 
     public void removeAll() {
         List<BillItem> tmp = new ArrayList<>();
-        for (BillItem b : selectedBillItems) {
+        for (BillItem b : getSelectedBillItems()) {
             tmp.add(getBillItems().get(b.getSearialNo()));
         }
         billItems.removeAll(tmp);
@@ -1797,10 +1853,10 @@ public class CashRecieveBillController implements Serializable {
             getCurrent().getBillItems().add(tmp);
             getBillItemFacade().create(tmp);
 
-            getBillBean().updateInwardDipositList(tmp.getPatientEncounter(), getCurrent());
             updateReferenceBht(tmp);
 
         }
+        linkToFinalBillsOrWarn(getCurrent(), getSelectedBillItems());
 
     }
 
@@ -1814,6 +1870,10 @@ public class CashRecieveBillController implements Serializable {
             throw new RuntimeException("Reference bill is null for BillItem ID: " + tmp.getId()
                     + ". This indicates a data integrity issue.");
         }
+        // Add the payment to a fresh copy, not the one held since the bill was
+        // selected, so a payment recorded meanwhile is not overwritten (#25467).
+        originalBill = freshBill(originalBill);
+        tmp.setReferenceBill(originalBill);
 
         // Update original bill's financial fields
         updateBillFinancialFieldsForPayment(originalBill, paymentValue);
@@ -1821,9 +1881,11 @@ public class CashRecieveBillController implements Serializable {
         // Step 2: Get and update the reference bill's reference bill if it exists
         Bill referenceBillOfOriginal = originalBill.getReferenceBill();
         if (referenceBillOfOriginal != null) {
+            referenceBillOfOriginal = freshBill(referenceBillOfOriginal);
             // Update reference bill's financial fields as well
             updateBillFinancialFieldsForPayment(referenceBillOfOriginal, paymentValue);
         }
+        linkSettlementToClaims(tmp);
     }
 
     /**
@@ -1847,11 +1909,20 @@ public class CashRecieveBillController implements Serializable {
     }
 
     private void updateSettlingCreditBillSettledValues(BillItem billItemWithReferanceToCreditBill) {
+        Bill commitment = billItemWithReferanceToCreditBill.getReferenceBill();
+        // An inpatient company commitment is read and saved under the final bill lock (#26159).
+        getBillBean().runUnderFinalBillLockOfCommitment(commitment,
+                () -> updateSettlingCreditBillSettledValuesLocked(billItemWithReferanceToCreditBill));
+        // After the receipt has committed, recount the final bill and company shares (#26159).
+        getBillBean().recountFinalBillAfterCompanyReceipt(billItemWithReferanceToCreditBill.getReferenceBill());
+    }
+
+    private void updateSettlingCreditBillSettledValuesLocked(BillItem billItemWithReferanceToCreditBill) {
         // Work on a fresh copy of the reference bill, not the copy held in this session bean
         // since the bill was selected, so other payments are never overwritten.
         Bill referenceBill = billItemWithReferanceToCreditBill.getReferenceBill();
         if (referenceBill != null && referenceBill.getId() != null) {
-            Bill fresh = getBillFacade().find(referenceBill.getId());
+            Bill fresh = getBillFacade().findWithoutCache(referenceBill.getId());
             if (fresh != null) {
                 referenceBill = fresh;
                 billItemWithReferanceToCreditBill.setReferenceBill(fresh);
@@ -1869,10 +1940,7 @@ public class CashRecieveBillController implements Serializable {
 
         // CRITICAL FIX: Update balance field to stay synchronized with paid amount
         // Calculate the accurate current balance using the same formula as calculateCurrentBalance
-        double netTotal = Math.abs(referenceBill.getNetTotal() + referenceBill.getVat());
-        double refundAmount = Math.abs(getCreditBean().getRefundAmount(referenceBill));
-        double currentBalance = netTotal - (settleCreditValueTotal + refundAmount);
-        referenceBill.setBalance(Math.max(0, currentBalance)); // Ensure balance doesn't go negative
+        referenceBill.setBalance(getCreditBean().calculateOutstandingBalance(referenceBill));
 
         // Check if bill is fully paid and set paidAt timestamp
         double absBillAmount = Math.abs(referenceBill.getNetTotal());
@@ -1884,6 +1952,35 @@ public class CashRecieveBillController implements Serializable {
         }
 
         getBillFacade().edit(referenceBill);
+        linkSettlementToClaims(billItemWithReferanceToCreditBill);
+    }
+
+    /**
+     * Links a saved credit collection item to the open claim holding the paid bill and
+     * updates that claim's status (#25847). Payment is already saved, so a failure here is
+     * logged and shown as a warning, never rolled back into the payment.
+     */
+    private void linkSettlementToClaims(BillItem savedItem) {
+        if (savedItem == null || savedItem.getBill() == null || savedItem.getReferenceBill() == null
+                || savedItem.getBill().getBillTypeAtomic() != BillTypeAtomic.OPD_CREDIT_COMPANY_PAYMENT_RECEIVED) {
+            return;
+        }
+        try {
+            creditCompanyClaimService.recordSettlement(savedItem.getBill(),
+                    java.util.Collections.singletonList(savedItem), getSessionController().getLoggedUser());
+        } catch (RuntimeException e) {
+            LOGGER.log(Level.SEVERE, "Could not link settlement to its claim", e);
+            JsfUtil.addErrorMessage("The payment was saved, but it could not be linked to its credit company claim. Tell the administrator.");
+        }
+    }
+
+    // Links the payment to each admission's final bill once, using a fresh read, so a
+    // final bill cancelled since this page opened is not written back as live (#25521).
+    // A payment for several admissions gives each final bill only its own share (#25547).
+    private void linkToFinalBillsOrWarn(Bill payment, List<BillItem> items) {
+        if (!getBillBean().linkToFreshFinalBillsPerAdmission(payment, items)) {
+            JsfUtil.addErrorMessage("The final bill of an admission in this payment is cancelled, so this payment was not added to it. Please check the admission's final bill.");
+        }
     }
 
     private void updateReferenceBht(BillItem tmp) {
@@ -2420,6 +2517,19 @@ public class CashRecieveBillController implements Serializable {
         if (totalSettlementAmount <= 0) {
             JsfUtil.addErrorMessage("Cannot settle bills with zero total amount. Total settlement amount must be greater than zero.");
             return;
+        }
+
+        // Re-check each amount against the bill's current due: a payment may have
+        // been recorded for the same bill since this page loaded it (#25467).
+        for (BillItem item : getBillItems()) {
+            double due = getReferenceBallance(item);
+            if (item.getNetValue() - due > 0.01) {
+                JsfUtil.addErrorMessage(String.format("Bill %s: paying %.2f is more than its current due of %.2f. "
+                        + "It may have been paid since this page was opened. Please start a new bill.",
+                        item.getReferenceBill() != null ? item.getReferenceBill().getDeptId() : "",
+                        item.getNetValue(), due));
+                return;
+            }
         }
 
         // Generate department bill number for OPD credit company payment

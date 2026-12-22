@@ -70,6 +70,7 @@ import com.divudi.core.facade.ServiceSessionFacade;
 import com.divudi.core.facade.SmsFacade;
 import com.divudi.core.facade.StaffFacade;
 import com.divudi.core.util.JsfUtil;
+import com.divudi.core.util.SmsSendSummary;
 import com.divudi.bean.channel.ChannelPatientValidationRules;
 import com.divudi.core.util.SessionBookingLock;
 import com.divudi.bean.hr.StaffController;
@@ -727,7 +728,10 @@ public class ClinicController implements Serializable, ControllerWithPatientView
         double remainAmount = calculatRemainForMultiplePaymentTotal();
         if (paymentMethod == PaymentMethod.MultiplePaymentMethods) {
             int arrSize = paymentMethodData.getPaymentMethodMultiple().getMultiplePaymentMethodComponentDetails().size();
-            ComponentDetail pm = paymentMethodData.getPaymentMethodMultiple().getMultiplePaymentMethodComponentDetails().get(arrSize - 1);
+            ComponentDetail pm = com.divudi.core.data.dataStructure.ComponentDetail.autoFillTarget(paymentMethodData.getPaymentMethodMultiple().getMultiplePaymentMethodComponentDetails());
+            if (pm == null) {
+                return;
+            }
             if (pm.getPaymentMethod() == PaymentMethod.Cash) {
                 pm.getPaymentMethodData().getCash().setTotalValue(remainAmount);
             } else if (pm.getPaymentMethod() == PaymentMethod.Card) {
@@ -853,18 +857,21 @@ public class ClinicController implements Serializable, ControllerWithPatientView
             return;
         }
 
+        SmsSendSummary smsSummary = new SmsSendSummary();
         for (BillSession bs : billSessions) {
             if (bs.getBill() == null) {
                 continue;
             }
-            if (bs.getBill().getPatient().getPerson().getSmsNumber() == null) {
+            String smsTo = bs.getBill().getPatient().getPerson().getSmsNumber();
+            if (SmsSendSummary.isBlank(smsTo)) {
+                smsSummary.addNoPhone();
                 continue;
             }
             Sms e = new Sms();
             e.setCreatedAt(new Date());
             e.setCreater(sessionController.getLoggedUser());
             e.setBill(bs.getBill());
-            e.setReceipientNumber(bs.getBill().getPatient().getPerson().getSmsNumber());
+            e.setReceipientNumber(smsTo);
             e.setSendingMessage(createChanellSessionCancellationBookingSms(bs.getBill()));
             e.setDepartment(getSessionController().getLoggedUser().getDepartment());
             e.setInstitution(getSessionController().getLoggedUser().getInstitution());
@@ -872,11 +879,12 @@ public class ClinicController implements Serializable, ControllerWithPatientView
             e.setSmsType(MessageType.ChannelCancellation);
             getSmsFacade().create(e);
             Boolean sent = smsManager.sendSms(e);
+            smsSummary.add(sent);
             e.setSentSuccessfully(sent);
             getSmsFacade().edit(e);
 
         }
-        JsfUtil.addSuccessMessage("SMS Sent to all Patients.");
+        smsSummary.report("SMS to all Patients");
     }
 
     public void sendSmsChannelSessionTImeChangeNotification() {
@@ -885,18 +893,21 @@ public class ClinicController implements Serializable, ControllerWithPatientView
             return;
         }
 
+        SmsSendSummary smsSummary = new SmsSendSummary();
         for (BillSession bs : billSessions) {
             if (bs.getBill() == null) {
                 continue;
             }
-            if (bs.getBill().getPatient().getPerson().getSmsNumber() == null) {
+            String smsTo = bs.getBill().getPatient().getPerson().getSmsNumber();
+            if (SmsSendSummary.isBlank(smsTo)) {
+                smsSummary.addNoPhone();
                 continue;
             }
             Sms e = new Sms();
             e.setCreatedAt(new Date());
             e.setCreater(sessionController.getLoggedUser());
             e.setBill(bs.getBill());
-            e.setReceipientNumber(bs.getBill().getPatient().getPerson().getSmsNumber());
+            e.setReceipientNumber(smsTo);
             e.setSendingMessage(createChanellSessionTimeChangeSms(bs.getBill()));
             e.setDepartment(getSessionController().getLoggedUser().getDepartment());
             e.setInstitution(getSessionController().getLoggedUser().getInstitution());
@@ -904,11 +915,12 @@ public class ClinicController implements Serializable, ControllerWithPatientView
             e.setSmsType(MessageType.ChannelTimeDateChange);
             getSmsFacade().create(e);
             Boolean sent = smsManager.sendSms(e);
+            smsSummary.add(sent);
             e.setSentSuccessfully(sent);
             getSmsFacade().edit(e);
 
         }
-        JsfUtil.addSuccessMessage("SMS Sent to all Patients.");
+        smsSummary.report("SMS to all Patients");
     }
 
     public void reopenSession() {
@@ -2104,6 +2116,9 @@ public class ClinicController implements Serializable, ControllerWithPatientView
     }
 
     public void channelBookingCancel() {
+        if (selectedBillSession != null && com.divudi.core.util.CancellationBillCheck.refuse(selectedBillSession.getBill())) {
+            return;
+        }
         switch (getCancelPaymentMethod()) {
             case Cash:
                 if (configOptionApplicationController.getBooleanValueByKey("Enable Drawer Manegment", true)) {
@@ -2535,7 +2550,7 @@ public class ClinicController implements Serializable, ControllerWithPatientView
             }
 
             //To Do
-//            if (institution.getBallance() - amount < 0 - institution.getAllowedCredit()) {
+//            if (institution.getBallance() - amount < 0 - institution.getAllowedCreditLimit()) {
 //                errorText = "Agency Balance is Not Enough";
 //                JsfUtil.addErrorMessage("Agency Balance is Not Enough");
 //                return true;
@@ -2556,7 +2571,7 @@ public class ClinicController implements Serializable, ControllerWithPatientView
         }
 
         if (isForiegn()) {
-            if (getSelectedSessionInstance().getOriginatingSession().getTotalFfee() > (institution.getBallance() + institution.getAllowedCredit())) {
+            if (getSelectedSessionInstance().getOriginatingSession().getTotalFfee() > (institution.getBallance() + institution.getAllowedCreditLimit())) {
                 JsfUtil.addErrorMessage("Please Increase Credit Limit or Balance");
                 activeCreditLimitPannel = true;
                 return;
@@ -2564,7 +2579,7 @@ public class ClinicController implements Serializable, ControllerWithPatientView
         }
 
         if (!isForiegn()) {
-            if (getSelectedSessionInstance().getOriginatingSession().getTotalFee() > (institution.getBallance() + institution.getAllowedCredit())) {
+            if (getSelectedSessionInstance().getOriginatingSession().getTotalFee() > (institution.getBallance() + institution.getAllowedCreditLimit())) {
                 JsfUtil.addErrorMessage("Please Increase Credit Limit or Balance");
                 activeCreditLimitPannel = true;
                 return;
@@ -3289,6 +3304,13 @@ public class ClinicController implements Serializable, ControllerWithPatientView
             settleSucessFully = false;
             return;
         }
+        // Before any write: the patient may have been merged after it was selected (#26631; before the payment check, which can change a staff balance).
+        String retiredRefusal = retiredPatientRefusal(patient);
+        if (retiredRefusal != null) {
+            JsfUtil.addErrorMessage(retiredRefusal);
+            settleSucessFully = false;
+            return;
+        }
         if (!configOptionApplicationController.getBooleanValueByKey("No Payments for Clinic Booking")) {
             if (paymentMethodErrorPresent()) {
                 JsfUtil.addErrorMessage("Please Enter Payment Details");
@@ -3541,18 +3563,21 @@ public class ClinicController implements Serializable, ControllerWithPatientView
         if (billSessions == null || billSessions.isEmpty()) {
             return;
         }
+        SmsSendSummary smsSummary = new SmsSendSummary();
         for (BillSession bs : billSessions) {
             if (bs.getBill() == null) {
                 continue;
             }
-            if (bs.getBill().getPatient().getPerson().getSmsNumber() == null) {
+            String smsTo = bs.getBill().getPatient().getPerson().getSmsNumber();
+            if (SmsSendSummary.isBlank(smsTo)) {
+                smsSummary.addNoPhone();
                 continue;
             }
             Sms e = new Sms();
             e.setCreatedAt(new Date());
             e.setCreater(sessionController.getLoggedUser());
             e.setBill(bs.getBill());
-            e.setReceipientNumber(bs.getBill().getPatient().getPerson().getSmsNumber());
+            e.setReceipientNumber(smsTo);
             e.setSendingMessage(createChanellBookingDoctorArrivalSms(bs.getBill()));
             e.setDepartment(getSessionController().getLoggedUser().getDepartment());
             e.setInstitution(getSessionController().getLoggedUser().getInstitution());
@@ -3560,32 +3585,36 @@ public class ClinicController implements Serializable, ControllerWithPatientView
             e.setSmsType(MessageType.ChannelDoctorArrival);
             getSmsFacade().create(e);
             Boolean sent = smsManager.sendSms(e);
+            smsSummary.add(sent);
             e.setSentSuccessfully(sent);
             getSmsFacade().edit(e);
 
         }
-        JsfUtil.addSuccessMessage("SMS Sent to all Patients.");
+        smsSummary.report("SMS to all Patients");
     }
 
     public void sendSmsOnChannelMissingChannelBookings() {
         if (billSessions == null || billSessions.isEmpty()) {
             return;
         }
+        SmsSendSummary smsSummary = new SmsSendSummary();
         for (BillSession bs : billSessions) {
             if (bs.getBill() == null) {
                 continue;
             }
-            if (bs.getBill().getPatient().getPerson().getSmsNumber() == null) {
+            if (bs.isCompleted()) {
                 continue;
             }
-            if (bs.isCompleted()) {
+            String smsTo = bs.getBill().getPatient().getPerson().getSmsNumber();
+            if (SmsSendSummary.isBlank(smsTo)) {
+                smsSummary.addNoPhone();
                 continue;
             }
             Sms e = new Sms();
             e.setCreatedAt(new Date());
             e.setCreater(sessionController.getLoggedUser());
             e.setBill(bs.getBill());
-            e.setReceipientNumber(bs.getBill().getPatient().getPerson().getSmsNumber());
+            e.setReceipientNumber(smsTo);
             e.setSendingMessage(createChanellBookingNoShowSms(bs.getBill()));
             e.setDepartment(getSessionController().getLoggedUser().getDepartment());
             e.setInstitution(getSessionController().getLoggedUser().getInstitution());
@@ -3593,11 +3622,12 @@ public class ClinicController implements Serializable, ControllerWithPatientView
             e.setSmsType(MessageType.ChannelNoShow);
             getSmsFacade().create(e);
             Boolean sent = smsManager.sendSms(e);
+            smsSummary.add(sent);
             e.setSentSuccessfully(sent);
             getSmsFacade().edit(e);
 
         }
-        JsfUtil.addSuccessMessage("SMS Sent to all No Show Patients.");
+        smsSummary.report("SMS to all No Show Patients");
     }
 
     public void sendSmsOnChannelCancellationBookings() {
@@ -3608,7 +3638,9 @@ public class ClinicController implements Serializable, ControllerWithPatientView
         if (bs.getBill() == null) {
             return;
         }
-        if (bs.getBill().getPatient().getPerson().getSmsNumber() == null) {
+        String cancelSmsNumber = bs.getBill().getPatient().getPerson().getSmsNumber();
+        if (cancelSmsNumber == null || cancelSmsNumber.trim().isEmpty()) {
+            JsfUtil.addWarningMessage("No SMS was sent: the booking has no phone number.");
             return;
         }
         if (bs.isCompleted()) {
@@ -3618,7 +3650,7 @@ public class ClinicController implements Serializable, ControllerWithPatientView
         e.setCreatedAt(new Date());
         e.setCreater(sessionController.getLoggedUser());
         e.setBill(bs.getBill());
-        e.setReceipientNumber(bs.getBill().getPatient().getPerson().getSmsNumber());
+        e.setReceipientNumber(cancelSmsNumber);
         e.setSendingMessage(createChanellCancellationBookingSms(bs.getBill()));
         e.setDepartment(getSessionController().getLoggedUser().getDepartment());
         e.setInstitution(getSessionController().getLoggedUser().getInstitution());
@@ -3629,7 +3661,11 @@ public class ClinicController implements Serializable, ControllerWithPatientView
         e.setSentSuccessfully(sent);
         getSmsFacade().edit(e);
 
-        JsfUtil.addSuccessMessage("SMS Sent Patient.");
+        if (sent) {
+            JsfUtil.addSuccessMessage("SMS Sent Patient.");
+        } else {
+            JsfUtil.addErrorMessage("SMS was not sent to the patient. It is saved as not sent.");
+        }
     }
 
     private String createChanellBookingDoctorArrivalSms(Bill b) {
@@ -5158,7 +5194,7 @@ public class ClinicController implements Serializable, ControllerWithPatientView
                 return true;
             }
 
-            if (institution.getBallance() - getSelectedSessionInstance().getOriginatingSession().getTotal() < 0 - institution.getAllowedCredit()) {
+            if (institution.getBallance() - getSelectedSessionInstance().getOriginatingSession().getTotal() < 0 - institution.getAllowedCreditLimit()) {
                 errorText = "Agency Balance is Not Enough";
                 JsfUtil.addErrorMessage("Agency Balance is Not Enough");
                 return true;
@@ -6987,7 +7023,7 @@ public class ClinicController implements Serializable, ControllerWithPatientView
         if (getBillSession().getBill().getPaymentMethod() == PaymentMethod.Credit) {
             if (getBillSession().getBill().getFromInstitution() != null
                     && getBillSession().getBill().getFromInstitution().getBallance()
-                    - getBillSession().getBill().getTotal() < -getBillSession().getBill().getFromInstitution().getAllowedCredit()) {
+                    - getBillSession().getBill().getTotal() < -getBillSession().getBill().getFromInstitution().getAllowedCreditLimit()) {
                 JsfUtil.addErrorMessage("Agency Balance is Not Enough");
                 return true;
             }
@@ -8351,6 +8387,23 @@ public class ClinicController implements Serializable, ControllerWithPatientView
         quickSearchPatientList = null;
     }
 
+    /**
+     * Returns null when the patient may be written. Returns the message to show when the
+     * patient is retired (merged away) in the database, or when the check failed (#26631).
+     * A new patient (no id) is never refused.
+     */
+    String retiredPatientRefusal(Patient p) {
+        try {
+            if (patientFacade.isRetiredInDatabase(p == null ? null : p.getId())) {
+                return PatientFacade.RETIRED_PATIENT_MESSAGE;
+            }
+        } catch (RuntimeException e) {
+            java.util.logging.Logger.getLogger(getClass().getName()).log(java.util.logging.Level.WARNING, "Patient retired check failed", e);
+            return PatientFacade.PATIENT_CHECK_FAILED_MESSAGE;
+        }
+        return null;
+    }
+
     @Override
     public void saveSelected(Patient p) {
         if (patient == null) {
@@ -8396,6 +8449,11 @@ public class ClinicController implements Serializable, ControllerWithPatientView
         String error = ChannelPatientValidationRules.validatePatientForSave(patient);
         if (error != null) {
             JsfUtil.addErrorMessage(error);
+            return;
+        }
+        String retiredRefusal = retiredPatientRefusal(patient);
+        if (retiredRefusal != null) {
+            JsfUtil.addErrorMessage(retiredRefusal);
             return;
         }
         boolean isNew = patient.getId() == null;

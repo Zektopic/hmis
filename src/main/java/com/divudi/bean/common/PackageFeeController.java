@@ -12,6 +12,8 @@ import com.divudi.core.entity.PackageFee;
 import com.divudi.core.facade.PackageFeeFacade;
 import java.io.Serializable;
 import java.util.Date;
+import java.util.HashMap;
+import java.util.Map;
 import java.util.List;
 import javax.ejb.EJB;
 import javax.enterprise.context.SessionScoped;

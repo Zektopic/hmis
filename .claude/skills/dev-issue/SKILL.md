@@ -169,6 +169,7 @@ JPQL-first, privilege system, AJAX update rules, etc.):
 - Java entities/services/DTOs/REST → `java-backend-developer` agent
 - XHTML/PrimeFaces views → `jsf-frontend-dev` agent
 - Mixed changes: split into per-area tasks and delegate each
+- Any `.xhtml` edited (not on a hotfix branch): also upgrade that page to the UI guidelines, in its own commit (`ui-guidelines` skill, "Touched page = upgraded page")
 
 Review the diffs from each agent before moving on — don't trust a summary
 without checking the actual edits.
@@ -384,7 +385,9 @@ read-back) has passed against the rebuilt local deployment. Base is
 Before creating the PR (small fixes may skip this), dispatch `hmis-rules-reviewer`
 on the branch diff, plus `hmis-security-reviewer` when it touches auth, tokens,
 signed links, `ws/`, privileges or no-login pages, and `hmis-ux-reviewer`
-(non-blocking) when it has `.xhtml`. Fix confirmed findings first.
+(non-blocking) when it has `.xhtml`. When the diff changes money, stock or bill
+logic, dispatch `hmis-rules-reviewer` with `model: opus` and `effort: medium`.
+Fix confirmed findings first.
 
 Run `mkdir -p "tmp/<issue>"` first, then write the PR body with the Write tool
 to `tmp/<issue>/pr-body.md` and pass
@@ -428,6 +431,9 @@ Repeat, up to **3 cycles**:
 3. Once checks pass: run the `review-pr` skill for `<PR#>`.
    - Auto-apply fixes for comments matching `review-pr`'s documented
      false-positive/valid-fix patterns.
+   - Decline and resolve bot suggestions that change the design or flow, or
+     bring a pattern most of the codebase does not use (PR Review §2a). Do
+     not implement them; list any you still think have merit in Notify.
    - For genuinely ambiguous comments, pause and ask the user — don't burn a
      cycle guessing.
    - If fixes were applied, push and go to 1.

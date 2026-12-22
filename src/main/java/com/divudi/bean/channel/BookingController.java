@@ -69,6 +69,8 @@ import com.divudi.core.facade.ServiceSessionFacade;
 import com.divudi.core.facade.SmsFacade;
 import com.divudi.core.facade.StaffFacade;
 import com.divudi.core.util.JsfUtil;
+import com.divudi.core.util.SmsSendSummary;
+import com.divudi.service.MultiplePaymentSplitService;
 import com.divudi.core.data.BillFinanceType;
 import com.divudi.core.data.BillTypeAtomic;
 import com.divudi.core.data.OptionScope;
@@ -95,6 +97,8 @@ import java.util.Objects;
 import java.util.stream.Collectors;
 import javax.ejb.EJB;
 import javax.enterprise.context.SessionScoped;
+import javax.faces.context.FacesContext;
+import javax.faces.event.PhaseId;
 import javax.inject.Inject;
 import javax.inject.Named;
 import javax.persistence.Temporal;
@@ -116,7 +120,11 @@ public class BookingController implements Serializable, ControllerWithPatient, C
      * EJBs
      */
     @EJB
+    private com.divudi.service.channel.SessionInstanceTimeService sessionInstanceTimeService;
+    @EJB
     private StaffFacade staffFacade;
+    @EJB
+    private com.divudi.service.ChannelService channelService;
     @EJB
     private ServiceSessionFacade serviceSessionFacade;
     @EJB
@@ -422,6 +430,22 @@ public class BookingController implements Serializable, ControllerWithPatient, C
      * membership scheme), using the same rules as createBillFeeForSessions.
      */
     public double getFeeDiscountForBooking() {
+        // The page reads this several times while rendering; the inputs cannot
+        // change during render, so look the discount up once per render (#25345).
+        FacesContext fc = FacesContext.getCurrentInstance();
+        boolean rendering = fc != null && fc.getCurrentPhaseId() == PhaseId.RENDER_RESPONSE;
+        String memoKey = "BookingController.feeDiscountForBooking";
+        if (rendering && fc.getAttributes().get(memoKey) instanceof Double) {
+            return (Double) fc.getAttributes().get(memoKey);
+        }
+        double discount = calculateFeeDiscountForBooking();
+        if (rendering) {
+            fc.getAttributes().put(memoKey, discount);
+        }
+        return discount;
+    }
+
+    private double calculateFeeDiscountForBooking() {
         double discount = 0.0;
         if (selectedItemFees == null) {
             return discount;
@@ -445,6 +469,20 @@ public class BookingController implements Serializable, ControllerWithPatient, C
      */
     public double getNetFeeTotalForBooking() {
         return getGrossFeeTotalForBooking() - getFeeDiscountForBooking();
+    }
+
+    /**
+     * Agency selected on Add Booking: warn when its balance plus allowed credit
+     * does not cover the amount this booking will charge it (#25345). The page
+     * has called this listener since it was added, but the method was missing.
+     */
+    public void validateAgentBalance() {
+        if (institution == null) {
+            return;
+        }
+        if (getNetFeeTotalForBooking() > institution.getBallance() + institution.getAllowedCreditLimit()) {
+            JsfUtil.addErrorMessage("Please Increase Credit Limit or Balance");
+        }
     }
 
     public double calculatRemainForMultiplePaymentTotal() {
@@ -474,7 +512,10 @@ public class BookingController implements Serializable, ControllerWithPatient, C
         //double remainAmount = calculatRemainForMultiplePaymentTotal();
         if (paymentMethod == PaymentMethod.MultiplePaymentMethods) {
             int arrSize = getPaymentMethodData().getPaymentMethodMultiple().getMultiplePaymentMethodComponentDetails().size();
-            ComponentDetail pm = getPaymentMethodData().getPaymentMethodMultiple().getMultiplePaymentMethodComponentDetails().get(arrSize - 1);
+            ComponentDetail pm = com.divudi.core.data.dataStructure.ComponentDetail.autoFillTarget(getPaymentMethodData().getPaymentMethodMultiple().getMultiplePaymentMethodComponentDetails());
+            if (pm == null) {
+                return;
+            }
             switch (pm.getPaymentMethod()) {
                 case Cash:
                     pm.getPaymentMethodData().getCash().setTotalValue(remainAmount);
@@ -620,6 +661,39 @@ public class BookingController implements Serializable, ControllerWithPatient, C
         sessionInstanceByDoctor = sessionInstanceFacade.findByJpql(jpql.toString(), m, TemporalType.DATE);
     }
 
+    /**
+     * A reschedule must not change what the patient was charged. Returns an
+     * error message when the target session's total differs from the source
+     * session's total (the booking bill is charged the originating session's
+     * total), otherwise null.
+     */
+    public static final String RESCHEDULE_TOTAL_CHECK_KEY = "Channel Reschedule - Refuse when the target session fee total differs";
+
+    public static String rescheduleTotalMismatchMessage(BillSession from, SessionInstance to) {
+        if (from == null || to == null || from.getSessionInstance() == null) {
+            return null;
+        }
+        double fromTotal = sessionTotal(from.getSessionInstance());
+        double toTotal = sessionTotal(to);
+        if (Math.abs(fromTotal - toTotal) > 0.005) {
+            return "Cannot reschedule: the selected session's fee total (" + String.format("%.2f", toTotal)
+                    + ") differs from the current session's fee total (" + String.format("%.2f", fromTotal)
+                    + "). Choose a session with the same total.";
+        }
+        return null;
+    }
+
+    private static double sessionTotal(SessionInstance si) {
+        Double t = null;
+        if (si.getOriginatingSession() != null) {
+            t = si.getOriginatingSession().getTotal();
+        }
+        if (t == null) {
+            t = si.getTotal();
+        }
+        return t == null ? 0.0 : t;
+    }
+
     public void sessionReschedule() {
         if (getSelectedSessionInstanceForRechedule() == null) {
             JsfUtil.addErrorMessage("Pleace Select Session For Rechedule");
@@ -628,6 +702,14 @@ public class BookingController implements Serializable, ControllerWithPatient, C
 
         if (selectedBillSession == null) {
             JsfUtil.addErrorMessage("Bill session is not valid !");
+            return;
+        }
+
+        String totalMismatch = configOptionApplicationController.getBooleanValueByKey(BookingController.RESCHEDULE_TOTAL_CHECK_KEY, true)
+                ? BookingController.rescheduleTotalMismatchMessage(selectedBillSession, getSelectedSessionInstanceForRechedule())
+                : null;
+        if (totalMismatch != null) {
+            JsfUtil.addErrorMessage(totalMismatch);
             return;
         }
 
@@ -751,6 +833,8 @@ public class BookingController implements Serializable, ControllerWithPatient, C
         newBillSession.setBillItem(bs.getBillItem());
         newBillSession.setReferenceBillSession(bs);
         newBillSession.setRescheduledFromBillSession(bs);
+        // the paid link moves with the booking, as on By Dates and By Month (#27090)
+        newBillSession.setPaidBillSession(bs.getPaidBillSession());
         newBillSession.setCreatedAt(new Date());
         newBillSession.setCreater(getSessionController().getLoggedUser());
         newBillSession.setSessionInstance(getSelectedSessionInstanceForRechedule());
@@ -794,7 +878,34 @@ public class BookingController implements Serializable, ControllerWithPatient, C
         bs.setRescheduledToBillSession(newBillSession);
         getBillSessionFacade().edit(bs);
         recheduledBillSession = newBillSession;
+        recountSessionsAfterMove(bs.getSessionInstance(), si);
+    }
 
+    // After a move the list must show the right P and B at once (#27090). A failed recount is logged and never undoes the move.
+    private void recountSessionsAfterMove(SessionInstance oldSession, SessionInstance newSession) {
+        for (SessionInstance copy : ChannelBookingCountRules.sessionsToRecount(oldSession, newSession)) {
+            try {
+                SessionInstance fresh = channelService.recountSessionAfterMove(copy);
+                List<List<SessionInstance>> pageLists = Arrays.asList(sessionInstances, sessionInstancesFiltered,
+                        sortedSessionInstances, sessionInstanceByDoctor, sessionInstancesToday);
+                List<SessionInstance> pageCopies = new ArrayList<>();
+                pageCopies.add(copy);
+                pageCopies.add(selectedSessionInstance);
+                for (List<SessionInstance> l : pageLists) {
+                    if (l != null) {
+                        pageCopies.addAll(l);
+                    }
+                }
+                for (SessionInstance other : pageCopies) {
+                    if (other != null && copy.getId() != null && copy.getId().equals(other.getId())) {
+                        ChannelBookingCountRules.copyCounts(fresh, other);
+                    }
+                }
+            } catch (RuntimeException e) {
+                java.util.logging.Logger.getLogger(getClass().getName()).log(java.util.logging.Level.SEVERE,
+                        "Recount of a session after a reschedule failed; the reschedule is complete (#27090)", e);
+            }
+        }
     }
 
     public void sendSmsOnChannelBookingReschedule() {
@@ -1572,6 +1683,13 @@ public class BookingController implements Serializable, ControllerWithPatient, C
             return;
         }
 
+        if (paymentMethod == PaymentMethod.Agent
+                && getNetFeeTotalForBooking() > institution.getBallance() + institution.getAllowedCreditLimit()) {
+            JsfUtil.addErrorMessage("Agency Balance is Not Enough. Please Increase Credit Limit or Balance");
+            settleSucessFully = false;
+            return;
+        }
+
         if (paymentMethod == PaymentMethod.OnCall) {
             if (selectedSessionInstance.getOriginatingSession() != null && selectedSessionInstance.getOriginatingSession().isPaidAppointmentsOnly()) {
                 JsfUtil.addErrorMessage("This Session is Paid Appointments Only");
@@ -1587,7 +1705,10 @@ public class BookingController implements Serializable, ControllerWithPatient, C
                 return;
             }
         }
-        patientController.save(patient);
+        if (!patientController.save(patient)) {
+            settleSucessFully = false;
+            return;
+        }
         printingBill = saveBilledBill(reservedBooking);
 
         if (printingBill.getBillTypeAtomic().getBillFinanceType() == BillFinanceType.CASH_IN) {
@@ -1630,7 +1751,10 @@ public class BookingController implements Serializable, ControllerWithPatient, C
                 return null;
             }
         }
-        patientController.save(patient);
+        if (!patientController.save(patient)) {
+            settleSucessFully = false;
+            return null;
+        }
         return saveBilledBillForPatientPortal();
     }
 
@@ -1657,26 +1781,29 @@ public class BookingController implements Serializable, ControllerWithPatient, C
         if (billSessions == null || billSessions.isEmpty()) {
             return;
         }
+        SmsSendSummary smsSummary = new SmsSendSummary();
         for (BillSession bs : billSessions) {
             if (bs.getBill() == null) {
                 continue;
             }
             String mobile = "";
             if (bs.getBill().getBillTypeAtomic() != BillTypeAtomic.CHANNEL_BOOKING_FOR_PAYMENT_ONLINE_COMPLETED_PAYMENT) {
-                if (bs.getBill().getPatient().getPerson().getSmsNumber() == null) {
-                    continue;
-                }
                 mobile = bs.getBill().getPatient().getPerson().getSmsNumber();
             } else if (bs.getBill().getBillTypeAtomic() == BillTypeAtomic.CHANNEL_BOOKING_FOR_PAYMENT_ONLINE_COMPLETED_PAYMENT
                     && bs.getBill().getReferenceBill() != null && bs.getBill().getReferenceBill().getOnlineBooking() != null) {
                 mobile = bs.getBill().getReferenceBill().getOnlineBooking().getPhoneNo();
             }
 
+            String smsTo = mobile;
+            if (SmsSendSummary.isBlank(smsTo)) {
+                smsSummary.addNoPhone();
+                continue;
+            }
             Sms e = new Sms();
             e.setCreatedAt(new Date());
             e.setCreater(sessionController.getLoggedUser());
             e.setBill(bs.getBill());
-            e.setReceipientNumber(mobile);
+            e.setReceipientNumber(smsTo);
             e.setSendingMessage(createChanellBookingDoctorArrivalSms(bs.getBill()));
             e.setDepartment(getSessionController().getLoggedUser().getDepartment());
             e.setInstitution(getSessionController().getLoggedUser().getInstitution());
@@ -1684,11 +1811,12 @@ public class BookingController implements Serializable, ControllerWithPatient, C
             e.setSmsType(MessageType.ChannelDoctorArrival);
             getSmsFacade().create(e);
             Boolean sent = smsManager.sendSms(e);
+            smsSummary.add(sent);
             e.setSentSuccessfully(sent);
             getSmsFacade().edit(e);
 
         }
-        JsfUtil.addSuccessMessage("SMS Sent to all Patients.");
+        smsSummary.report("SMS to all Patients");
     }
 
     public void sendSmsOnChannelBookedCompleted() {
@@ -1723,21 +1851,24 @@ public class BookingController implements Serializable, ControllerWithPatient, C
         if (billSessions == null || billSessions.isEmpty()) {
             return;
         }
+        SmsSendSummary smsSummary = new SmsSendSummary();
         for (BillSession bs : billSessions) {
             if (bs.getBill() == null) {
                 continue;
             }
-            if (bs.getBill().getPatient().getPerson().getSmsNumber() == null) {
+            if (bs.isCompleted()) {
                 continue;
             }
-            if (bs.isCompleted()) {
+            String smsTo = bs.getBill().getPatient().getPerson().getSmsNumber();
+            if (SmsSendSummary.isBlank(smsTo)) {
+                smsSummary.addNoPhone();
                 continue;
             }
             Sms e = new Sms();
             e.setCreatedAt(new Date());
             e.setCreater(sessionController.getLoggedUser());
             e.setBill(bs.getBill());
-            e.setReceipientNumber(bs.getBill().getPatient().getPerson().getSmsNumber());
+            e.setReceipientNumber(smsTo);
             e.setSendingMessage(createChanellBookingNoShowSms(bs.getBill()));
             e.setDepartment(getSessionController().getLoggedUser().getDepartment());
             e.setInstitution(getSessionController().getLoggedUser().getInstitution());
@@ -1745,11 +1876,12 @@ public class BookingController implements Serializable, ControllerWithPatient, C
             e.setSmsType(MessageType.ChannelNoShow);
             getSmsFacade().create(e);
             Boolean sent = smsManager.sendSms(e);
+            smsSummary.add(sent);
             e.setSentSuccessfully(sent);
             getSmsFacade().edit(e);
 
         }
-        JsfUtil.addSuccessMessage("SMS Sent to all No Show Patients.");
+        smsSummary.report("SMS to all No Show Patients");
     }
 
     private String createChanellBookingDoctorArrivalSms(Bill b) {
@@ -2738,10 +2870,19 @@ public class BookingController implements Serializable, ControllerWithPatient, C
             return;
         }
         selectedBillSession.setCompleted(true);
-        selectedBillSession.getPaidBillSession().setCompleted(true);
+        // After a move, the paid link points to the row of the old session. Do not complete that row: the patient came to the new session (#27090).
+        BillSession paidSession = selectedBillSession.getPaidBillSession();
+        boolean paidInOtherSession = paidSession != null && paidSession.getSessionInstance() != null
+                && selectedBillSession.getSessionInstance() != null
+                && !paidSession.getSessionInstance().equals(selectedBillSession.getSessionInstance());
+        if (paidSession != null && !paidInOtherSession) {
+            paidSession.setCompleted(true);
+        }
         selectedBillSession.setCurrentlyConsulted(false);
         billSessionFacade.edit(selectedBillSession);
-        billSessionFacade.edit(selectedBillSession.getPaidBillSession());
+        if (paidSession != null && !paidInOtherSession) {
+            billSessionFacade.edit(paidSession);
+        }
         selectedSessionInstance.setLastCompletedBillSession(selectedBillSession);
         sessionInstanceFacade.edit(selectedSessionInstance);
         sendSmsOnChannelBookedCompleted();
@@ -3114,7 +3255,7 @@ public class BookingController implements Serializable, ControllerWithPatient, C
 
                 // Additional check for paid status
                 try {
-                    if (bs.getPaidBillSession() != null) {
+                    if (ChannelBookingCountRules.isPaid(bs)) {
                         paidPatientCount++;
                     }
                 } catch (NullPointerException npe) {
@@ -3144,7 +3285,7 @@ public class BookingController implements Serializable, ControllerWithPatient, C
 
                 // Additional check for Oncall status
                 try {
-                    if (bs.getPaidBillSession() == null && !bs.getBill().isCancelled()) {
+                    if (ChannelBookingCountRules.isOnCall(bs)) {
                         onCallPatientCount++;
                     }
                 } catch (NullPointerException npe) {
@@ -3229,7 +3370,7 @@ public class BookingController implements Serializable, ControllerWithPatient, C
                 return true;
             }
 
-            if (institution.getBallance() - getSelectedSessionInstance().getOriginatingSession().getTotal() < 0 - institution.getAllowedCredit()) {
+            if (institution.getBallance() - getNetFeeTotalForBooking() < 0 - institution.getAllowedCreditLimit()) {
                 errorText = "Agency Balance is Not Enough";
                 JsfUtil.addErrorMessage("Agency Balance is Not Enough");
                 return true;
@@ -3377,6 +3518,13 @@ public class BookingController implements Serializable, ControllerWithPatient, C
         savingBill.setSingleBillSession(savingBillSession);
         savingBill.setBillItems(savingBillItems);
         savingBill.setBillFees(savingBillFees);
+
+        // Totals come from the bill fees, which carry any discount, so the agent
+        // balance, the balance and the paid amount below use the net total (#25345).
+        calculateBillTotalsFromBillFees(savingBill, savingBillFees);
+        if (savingBill.getBillType().getParent() == BillType.ChannelCashFlow) {
+            savingBill.setPaidAmount(savingBill.getNetTotal());
+        }
 
         if (savingBill.getBillType() == BillType.ChannelAgent) {
             updateBallance(savingBill.getCreditCompany(), 0 - savingBill.getNetTotal(), HistoryType.ChannelBooking, savingBill, savingBillItem, savingBillSession, savingBillItem.getAgentRefNo());
@@ -3559,16 +3707,24 @@ public class BookingController implements Serializable, ControllerWithPatient, C
                         p.setPaidValue(cd.getPaymentMethodData().getCash().getTotalValue());
                         break;
                     case ewallet:
-
+                    case OnlineSettlement:
+                        // Each part keeps its own amount, so reports show it under its own method
+                        p.setPaidValue(MultiplePaymentSplitService.lineAmount(cd));
+                        break;
+                    case Slip:
+                        p.setPaidValue(MultiplePaymentSplitService.lineAmount(cd));
+                        p.setBank(cd.getPaymentMethodData().getSlip().getInstitution());
+                        p.setRealizedAt(cd.getPaymentMethodData().getSlip().getDate());
+                        break;
                     case Agent:
                     case Credit:
                     case PatientDeposit:
-                    case Slip:
                     case OnCall:
-                    case OnlineSettlement:
                     case Staff:
                     case YouOweMe:
                     case MultiplePaymentMethods:
+                    default:
+                        break;
                 }
 
                 paymentFacade.create(p);
@@ -4218,18 +4374,55 @@ public class BookingController implements Serializable, ControllerWithPatient, C
                 || si.getStartingNo() != tmp.getStartingNo()
                 || !Objects.equals(si.getStartingTime(), tmp.getStartingTime())
                 || si.isRetired() != tmp.isRetired();
-        if (!changed) {
+        if (tmp.getStartingTime() != null && si.getEndingTime() != null
+                && !si.getEndingTime().after(tmp.getStartingTime())) {
+            JsfUtil.addErrorMessage("Starting Time and Endtime are the same or Endtime is before Starting Time");
+            restoreSessionRow(tmp, si.getMaxNo(), si.getStartingNo(), si.getStartingTime(), si.isRetired());
             return;
         }
+        if (!changed) {
+            // A retry after a failed save: set the session time from the effective start and sync the bookings
+            try {
+                sessionInstanceTimeService.saveSessionAndSyncBookingTimes(si);
+            } catch (com.divudi.service.channel.SessionInstanceTimeException e) {
+                JsfUtil.addErrorMessage(e.getMessage());
+            } catch (RuntimeException e) {
+                JsfUtil.addErrorMessage("The session time could not be saved. Please try again.");
+            }
+            return;
+        }
+        int savedMaxNo = si.getMaxNo();
+        int savedStartingNo = si.getStartingNo();
+        Date savedStartingTime = si.getStartingTime();
+        boolean savedRetired = si.isRetired();
         si.setMaxNo(tmp.getMaxNo());
         si.setStartingNo(tmp.getStartingNo());
         si.setStartingTime(tmp.getStartingTime());
         si.setRetired(tmp.isRetired());
         si.setEditedAt(new Date());
         si.setEditer(getSessionController().getLoggedUser());
-        sessionInstanceFacade.edit(si);
+        try {
+            // Sets the session time, saves the session and updates the time of its bookings in one transaction
+            sessionInstanceTimeService.saveSessionAndSyncBookingTimes(si);
+        } catch (com.divudi.service.channel.SessionInstanceTimeException e) {
+            JsfUtil.addErrorMessage(e.getMessage());
+            restoreSessionRow(tmp, savedMaxNo, savedStartingNo, savedStartingTime, savedRetired);
+            return;
+        } catch (RuntimeException e) {
+            JsfUtil.addErrorMessage("The session time could not be saved. Please try again.");
+            restoreSessionRow(tmp, savedMaxNo, savedStartingNo, savedStartingTime, savedRetired);
+            return;
+        }
         tmp.setEditedAt(si.getEditedAt());
         tmp.setEditer(si.getEditer());
+    }
+
+    // Puts the saved values back on the row shown in the table, so a refused edit is not displayed as if it was saved
+    private void restoreSessionRow(SessionInstance row, int maxNo, int startingNo, Date startingTime, boolean retired) {
+        row.setMaxNo(maxNo);
+        row.setStartingNo(startingNo);
+        row.setStartingTime(startingTime);
+        row.setRetired(retired);
     }
 
     public void listnerStaffListForRowSelect() {

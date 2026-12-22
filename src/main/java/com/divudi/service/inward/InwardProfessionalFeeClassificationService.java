@@ -35,8 +35,10 @@ import javax.inject.Inject;
  * ("Consultant Fee"), a {@link Doctor} (non-consultant) defaults to
  * {@link InwardChargeType#DoctorAndNurses} ("Assistant Fee"), and anyone else (nurse,
  * technician, other paramedical staff) defaults to
- * {@link InwardChargeType#TechnicianAndParamedicalCharge} ("Technician Fee"). The user
- * may still change the preselected category before saving.
+ * {@link InwardChargeType#TechnicianAndParamedicalCharge} ("Technician Fee"). With no
+ * staff and no configured speciality default (a package fee not yet assigned to anyone)
+ * it is {@link InwardChargeType#ProfessionalCharge}, as for a fee with no category. The
+ * user may still change the preselected category before saving.
  *
  * <p>Hospitals that bill consultant and assistant fees as one professional charge
  * enable {@link ConfigOptionApplicationController#PROFESSIONAL_AND_ASSISTING_FEES_MERGED},
@@ -53,6 +55,7 @@ import javax.inject.Inject;
 public class InwardProfessionalFeeClassificationService implements Serializable {
 
     private static final long serialVersionUID = 1L;
+    private static final String TECHNICIAN_SPECIALITY = "TECHNICIAN";
 
     @Inject
     private ConfigOptionApplicationController configOptionApplicationController;
@@ -88,20 +91,62 @@ public class InwardProfessionalFeeClassificationService implements Serializable 
      * @param selectedSpeciality the speciality picked on the form; may be null
      */
     public InwardChargeType defaultCategoryFor(Staff staff, Speciality selectedSpeciality) {
+        return defaultCategoryFor(staff, selectedSpeciality, false);
+    }
+
+    public InwardChargeType defaultServiceFeeCategoryFor(Staff staff, Speciality feeSpeciality) {
+        return defaultCategoryFor(staff, feeSpeciality, true);
+    }
+
+    private InwardChargeType defaultCategoryFor(Staff staff, Speciality selectedSpeciality, boolean serviceFee) {
+        Speciality staffSpeciality = staff == null ? null : staff.getSpeciality();
         InwardChargeType fromSpeciality = configuredCategory(selectedSpeciality);
-        if (fromSpeciality == null && staff != null) {
-            fromSpeciality = configuredCategory(staff.getSpeciality());
+        if (fromSpeciality == null) {
+            fromSpeciality = configuredCategory(staffSpeciality);
         }
         if (fromSpeciality != null) {
             return fromSpeciality;
         }
-        if (staff instanceof Consultant) {
+        if (serviceFee && (isTechnicianSpeciality(selectedSpeciality) || isTechnicianSpeciality(staffSpeciality))) {
+            return InwardChargeType.TechnicianAndParamedicalCharge;
+        }
+        if (staff == null || staff instanceof Consultant) {
             return InwardChargeType.ProfessionalCharge;
         }
         if (staff instanceof Doctor) {
             return InwardChargeType.DoctorAndNurses;
         }
         return InwardChargeType.TechnicianAndParamedicalCharge;
+    }
+
+    private boolean isTechnicianSpeciality(Speciality speciality) {
+        return speciality != null && speciality.getName() != null
+                && TECHNICIAN_SPECIALITY.equalsIgnoreCase(speciality.getName().trim());
+    }
+
+    /** Matches technician fees on service bills saved before their category was populated correctly. */
+    public String legacyServiceTechnicianCondition(Map<String, Object> params) {
+        params.put("technicianSpeciality", TECHNICIAN_SPECIALITY);
+        params.put("legacyConsultantCategory", InwardChargeType.ProfessionalCharge);
+        params.put("professionalFeeCategories", Arrays.asList(InwardChargeType.ProfessionalCharge,
+                InwardChargeType.DoctorAndNurses, InwardChargeType.TechnicianAndParamedicalCharge));
+        String noFeeDefault = "(fsp.defaultProfessionalFeeCategory IS NULL "
+                + "OR fsp.defaultProfessionalFeeCategory NOT IN :professionalFeeCategories)";
+        String noStaffDefault = "(ssp.defaultProfessionalFeeCategory IS NULL "
+                + "OR ssp.defaultProfessionalFeeCategory NOT IN :professionalFeeCategories)";
+        String technicianSpeciality = "(UPPER(TRIM(fsp.name)) = :technicianSpeciality "
+                + "OR UPPER(TRIM(ssp.name)) = :technicianSpeciality)";
+
+        // Service entry derives the category automatically. Before the speciality
+        // name was used, a technician registered as a Consultant could be saved as a Consultant Fee.
+        return "((bf.professionalFeeCategory IS NULL "
+                + "OR (bf.professionalFeeCategory = :legacyConsultantCategory AND TYPE(st) = Consultant "
+                + "AND " + technicianSpeciality + ")) "
+                + "AND (fsp.defaultProfessionalFeeCategory = :technicianType "
+                + "OR (" + noFeeDefault + " AND ssp.defaultProfessionalFeeCategory = :technicianType))) "
+                + "OR (" + noFeeDefault + " AND " + noStaffDefault + " AND ("
+                + technicianSpeciality + " "
+                + "OR (bf.professionalFeeCategory IS NULL AND TYPE(st) NOT IN (Doctor, Consultant))))";
     }
 
     /**
@@ -185,6 +230,28 @@ public class InwardProfessionalFeeClassificationService implements Serializable 
      *         charge type, or is one this hospital does not use
      */
     public String staffCondition(String feeAlias, InwardChargeType target, Map<String, Object> params) {
+        return categoryCondition(feeAlias, target) + excludeCollectedByDoctor(feeAlias);
+    }
+
+    /**
+     * A JPQL fragment that leaves out the fees marked "Collected by Doctor"
+     * (the patient pays the doctor directly, so the fee is not part of the
+     * hospital bill, the patient's due or the claimable amount). It honours the
+     * flag saved on the fee whatever the current value of
+     * {@link ConfigOptionApplicationController#INWARD_PROFESSIONAL_FEE_ALLOW_FEE_COLLECTED_BY_DOCTOR}:
+     * that option only shows or hides the switch on the add page, so turning it
+     * off later never changes bills already saved. Until a fee is flagged the
+     * column is false or NULL and every query returns what it did before.
+     *
+     * <p>{@link #staffCondition} already appends it, so every bill total, fee
+     * list and report column built from it agrees. A fee saved before the flag
+     * existed may hold NULL, hence the explicit null test.
+     */
+    public String excludeCollectedByDoctor(String feeAlias) {
+        return " and (" + feeAlias + ".collectedByDoctorAtBilling = false or " + feeAlias + ".collectedByDoctorAtBilling is null) ";
+    }
+
+    private String categoryCondition(String feeAlias, InwardChargeType target) {
         if (target != InwardChargeType.ProfessionalCharge
                 && target != InwardChargeType.DoctorAndNurses
                 && target != InwardChargeType.TechnicianAndParamedicalCharge) {

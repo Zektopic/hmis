@@ -1,14 +1,6 @@
 ---
 name: hotfix-deploy
-description: >
-  Full hotfix workflow for deploying urgent fixes to a production branch
-  (coop-production, rh-production, southernlanka-production, etc.). Covers branch creation,
-  fix, commit, push, and PR targeting the production branch. Use when you need
-  to apply an urgent fix directly to a production environment without going
-  through the normal development → QA → prod pipeline. The agent may invoke
-  this on its own judgment to prepare a hotfix (branch, fix, commit, push,
-  PR) — merging the PR, which is what actually triggers CI/CD deployment,
-  remains a manual human action.
+description: 'Hotfix workflow to a production branch (coop-production, rh-production, ...): branch, fix, commit, push, PR to the production branch. Never merges; merging deploys. Use for urgent fixes, /hotfix-deploy.'
 allowed-tools: Bash, Read, Grep, Edit, Write
 argument-hint: "<prod-branch> <description>"
 ---
@@ -121,9 +113,21 @@ Pushing a change to `.github/workflows/*` needs a gh token with the `workflow` s
 
 If nothing is staged, the branch already has them. Without these files the local hook falls back to `origin/development`'s copy, but CI does not.
 
+Then remove stray gitlinks. Some deploy branches carry submodule entries with no `.gitmodules` URL (old `.claude/worktrees/*`, `hmis.wiki`, `wiki-tmp`), and CI checkout then fails with `No url found for submodule path`. List them and drop each one from the index, in its own commit:
+
+```bash
+git ls-tree -r HEAD | awk '$2=="commit"{print $4}'   # must print nothing
+git rm --cached <path>   # for each path printed
+git diff --cached --name-status   # only D lines for those paths
+git commit -m "chore: remove stray gitlink(s) so CI checkout works"   # no pathspec: `-- <path>` re-adds it from the working tree
+git ls-tree -r HEAD | awk '$2=="commit"{print $4}'   # re-check: must print nothing
+```
+
 ## Step 3 — Apply the Fix
 
 Make only the minimal changes required. Do NOT port unrelated features or refactors. Always compile the hotfix branch before opening the PR: PRs to deploy branches get no compile CI, and older branches often lack newer enum values or facade methods that a cherry-pick uses (2026-11-05: coop-staging lacked an `InwardChargeType` value; mp-production lacked `AbstractFacade.updateByJpql`).
+
+A green compile does not prove a port. Also diff each changed method against `development`, and click the changed action once in the app and check its expected result.
 
 Before editing `persistence.xml`, compare against the target production branch to understand the current state:
 ```bash
@@ -135,6 +139,14 @@ MSYS_NO_PATHCONV=1 git show origin/$0:src/main/resources/META-INF/persistence.xm
 - Use a sibling clone, not a worktree: `git clone --branch $0 --single-branch https://github.com/hmislk/hmis.git ../$0`, then set `user.name`/`user.email` (a fresh clone can't commit). Do Steps 2–3 in the clone, so the build you test includes the fix.
 - Swap in local JNDI (unstaged), build, then deploy with `asadmin --port 9048 deploy --force=true --contextroot rh --name rh-3.0.0 target/rh-3.0.0.war`. This replaces the developer's deployed build, so redeploy theirs when done.
 - If the menu is empty after login, sync the `Privileges` enum (see [Playwright E2E §138](../../../developer_docs/testing/playwright-e2e/privileges-config.md)), and ask whether the sync ships in the PR.
+
+## Step 3b — Update Database Button
+
+Every hotfix PR to a `*-production` or `*-staging` branch must carry the single Update Database button if the branch lacks it. Old branches only have the wiki page and "Add Columns", which does not work.
+- Check: `git grep -q loadDdlFromWikiAndUpdateBothDatabases origin/$0 -- src/main/java/com/divudi/bean/common/DataAdministrationController.java || echo LACKS`
+- Carry from `origin/development`: `DataAdministrationController.java` (`loadDdlFromWiki`, `loadDdlFromWikiAndUpdateBothDatabases` and what they use), `DatabaseMigrationVersionCheckService.java` if missing, `resources/ezcomp/midding_data_fields.xhtml`, `mf.xhtml`, `dataAdmin/missing_database_fields.xhtml`. Diff each against `development`.
+- Put it in the same PR. Never open a separate PR for it.
+- Reviewers give REV CHG on a hotfix PR to a branch without the button until it is in.
 
 ## Step 4 — Pre-Commit Checklist
 
@@ -196,6 +208,51 @@ production bill numbers, schema names and data-fix steps out of it — those go
 to the developer directly or in `tmp/`. See
 [What May Go Into a GitHub Issue, PR, or Comment](../../../developer_docs/git/github-public-content-policy.md).
 
+## Step 7a — Plan the Merge Window (Several Hotfix PRs)
+
+Merging is the user's call (or a `scheduled-pr-merge` job they approved).
+When you plan or schedule several hotfix merges for one window:
+
+- **Stagger merges whose apps share a VM.** Each deploy restarts an app on
+  Payara and loads the whole VM. Look up each branch's VM in the
+  [Deployment map](../../../developer_docs/deployment/ci-cd-pipeline-overview.md)
+  (VM column) and give apps on the same VM separate slots, at least 30
+  minutes apart. Apps on different VMs may share a slot. The staging VM
+  counts too: its apps are live.
+- **One merge per deploy branch per window.** The second PR to the same
+  branch can keep a red `single-deploy-pr` status after the first merges,
+  until the `single_deploy_pr_sweep` workflow re-runs. It runs when the deploy
+  of the first PR starts (about a minute), with a 15-minute schedule as
+  fallback, and a scheduled merge of it can stop on that status. Put both fixes in one PR
+  (Step 1a). If two PRs already exist, give the second a slot at least 20
+  minutes after the first, and before it merges confirm its
+  `single-deploy-pr` status is green; if not, run the sweep by hand
+  (`gh workflow run single_deploy_pr_sweep.yml --ref development`) and wait
+  for green.
+
+## Step 7b — Verify the Deploy Run
+
+After each merge, check the deploy run's result. A login page that loads
+proves nothing: it can be the old WAR still running.
+
+```bash
+gh run list --branch $0 --workflow <workflow file> --limit 3 --json databaseId,headSha,status,conclusion,createdAt
+```
+
+- `<workflow file>` is the branch's deploy workflow from the deployment map
+  (e.g. `coop_production_ci_cd.yml`); without it the list mixes in other
+  workflows. The newest deploy run's `headSha` must be the merge commit, `status` must be
+  `completed` and `conclusion` must be `success`.
+- `failure` / `cancelled`: open the log (`gh run view <id> --log-failed`),
+  tell the user, and re-run only after you know why (`gh run rerun <id>`).
+  A re-run keeps the same run id; check `attempt`
+  (`gh run view <id> --json attempt`) when you watch for it.
+- No run for the merge commit after a few minutes: there is nothing to re-run.
+  Tell the user; check the branch's workflow trigger and the Actions page
+  before anyone deploys another way.
+- Then do one quick in-app check of the fixed function, starting from the
+  app root.
+
 ## Step 8 — Restore Stashed Work
 
 ```bash
@@ -250,7 +307,7 @@ added/renamed, and similarly-named branches are NOT interchangeable.
 | Ruhunu hospital | `rh-production` | `rh-staging` is live again (since 2026-10-28) and writes to the same production DB. |
 | Southern Lanka | `southernlanka-production` | The only live app. `southernlanka-staging` is not used (app disabled, checked 2026-11-06); don't hotfix it. |
 | RMH | `rmh-production` | `rmh-staging` is not used (app disabled, checked 2026-11-06); don't hotfix it. |
-| Others | `suwani-production`, `asiripharmacy-production`, `digasiri-production`, `horizon-production`, `mp-production`, `mpold-production`, `roseth-production`, `ewc-production` | |
+| Others | `suwani-production`, `asiripharmacy-production`, `digasiri-production`, `horizon-production`, `mp-production`, `roseth-production`, `ewc-production` | `mpold-production` is decommissioned and `bms-production` is disabled; don't hotfix either. |
 
 The old `*-prod`, `*-prod-migrated` and `*-stg-migrated` branches were retired on
 2026-10-11 (archived as `archive/2026-10-11/<branch>` tags). Never target them.
@@ -267,3 +324,8 @@ before (it had to be closed and redone against the correct branch).
 
 - [Commit Conventions — Hotfix Branches](../../developer_docs/git/commit-conventions.md#hotfix-branches)
 - [Production Deployment Guide](../../wiki-docs/Deployment/Production-Deployment-Guide.md)
+
+
+## From CLAUDE.md (moved detail)
+
+sync `.gitignore` first (`git checkout origin/development -- .gitignore`); mirror every merged hotfix into `development` unless its commits were cherry-picked from `development` (Step 9a).

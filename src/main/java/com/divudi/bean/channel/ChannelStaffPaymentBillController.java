@@ -264,12 +264,14 @@ public class ChannelStaffPaymentBillController implements Serializable {
                 m.put("ins", getSessionController().getInstitution());
                 m.put("spe", getSpeciality());
                 m.put("typ", PersonInstitutionType.Channelling);
+                m.put("q", "%" + query.toUpperCase() + "%");
             } else {
                 sql = "select p from Staff p where p.retired=false and (upper(p.person.name) like :q or upper(p.code) like :q ) and p.speciality.id = " + getSpeciality().getId() + " order by p.person.name";
             }
         } else {
             sql = "select p from Staff p where p.retired=false and (upper(p.person.name) like :q or upper(p.code) like :q ) order by p.person.name";
         }
+        m.put("q", "%" + query.toUpperCase() + "%");
         suggestions = getStaffFacade().findByJpql(sql, m);
 
         return suggestions;
@@ -498,7 +500,8 @@ public class ChannelStaffPaymentBillController implements Serializable {
         hm.put("bt", bts);
         hm.put("ftp", FeeType.Staff);
         hm.put("class", BilledBill.class);
-        dueBillFees = billFeeFacade.findByJpql(sql, hm, TemporalType.TIMESTAMP);
+        // Load the patient in the same query, so the page never lazy-loads it later (#26395)
+        dueBillFees = billFeeFacade.findByJpqlWithLeftJoinFetch(sql, hm, TemporalType.TIMESTAMP, "b.bill.patient");
         //// // System.out.println("dueBillFees.size() = " + dueBillFees.size());
         //// // System.out.println("hm = " + hm);
         //// // System.out.println("sql = " + sql);
@@ -537,7 +540,8 @@ public class ChannelStaffPaymentBillController implements Serializable {
         m.put("ftp", FeeType.Staff);
         m.put("class", BilledBill.class);
         List<BillFee> nonRefundableBillFees = new ArrayList<>();
-        nonRefundableBillFees = billFeeFacade.findByJpql(sql, m, TemporalType.TIMESTAMP);
+        // Load the patient in the same query, so the page never lazy-loads it later (#26395)
+        nonRefundableBillFees = billFeeFacade.findByJpqlWithLeftJoinFetch(sql, m, TemporalType.TIMESTAMP, "b.bill.patient");
         // Without the completed-only filter the first query already returns absent bookings
         for (BillFee bf : nonRefundableBillFees) {
             if (!dueBillFees.contains(bf)) {

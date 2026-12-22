@@ -555,6 +555,7 @@ public class BookingPastController implements Serializable {
 
             } else {
                 m.put("sp", getSpeciality());
+                m.put("q", "%" + getSelectTextConsultant().toUpperCase() + "%");
                 if (getSpeciality() != null) {
                     if (getSessionController().getInstitutionPreference().isShowOnlyMarkedDoctors()) {
 

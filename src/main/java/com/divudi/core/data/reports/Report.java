@@ -757,6 +757,15 @@ public class Report<T> {
                     "%s",
                     3f));
 
+            rpCols.put("Booked Date", new ReportColumn<>("Booked Date",
+                     row -> {
+                            OnlineBookingDetialRow r = (OnlineBookingDetialRow) row;
+                            return r.getBookedDate() != null ? new SimpleDateFormat("dd MMM yyyy hh:mm a").format(r.getBookedDate()) : "";
+                    },
+                    TextAlignment.LEFT,
+                    "%s",
+                    4f));
+
             rpCols.put("Consultant", new ReportColumn<>("Consultant", OnlineBookingDetialRow::getConsultantName, TextAlignment.LEFT, "%s", 5f));
             rpCols.put("Speciality", new ReportColumn<>("Speciality", OnlineBookingDetialRow::getConsultantSpeciality, TextAlignment.LEFT, "%s", 4f));
             rpCols.put("Session Name", new ReportColumn<>("Session Name", OnlineBookingDetialRow::getSessionName, TextAlignment.LEFT, "%s", 4f));
@@ -794,9 +803,9 @@ public class Report<T> {
         @Override
         public void addFooterRow(Table table) throws IOException {
             if (this.isSerialNoColumnAtStart()) {
-                table.addCell(new Cell(1, 6).add(new Paragraph("")).setBackgroundColor(new DeviceRgb(192, 192, 192)));
+                table.addCell(new Cell(1, 7).add(new Paragraph("")).setBackgroundColor(new DeviceRgb(192, 192, 192)));
             } else {
-                table.addCell(new Cell(1, 5).add(new Paragraph("")).setBackgroundColor(new DeviceRgb(192, 192, 192)));
+                table.addCell(new Cell(1, 6).add(new Paragraph("")).setBackgroundColor(new DeviceRgb(192, 192, 192)));
             }
             Object footerValue;
  
@@ -1289,7 +1298,13 @@ public class Report<T> {
                                 if (b.getBillTypeAtomic() == BillTypeAtomic.CHANNEL_BOOKING_FOR_PAYMENT_ONLINE_COMPLETED_PAYMENT) {
                                     patientName = (b.getReferenceBill() != null && b.getReferenceBill().getOnlineBooking() != null) ? b.getReferenceBill().getOnlineBooking().getPatientName() : "";
                                 } else if (b.getBillTypeAtomic() == BillTypeAtomic.CHANNEL_CANCELLATION_WITH_PAYMENT_ONLINE_BOOKING) {
-                                patientName = (b.getBilledBill() != null && b.getBilledBill().getReferenceBill() != null && b.getBilledBill().getReferenceBill().getOnlineBooking() != null) ? b.getBilledBill().getReferenceBill().getOnlineBooking().getPatientName() : "";
+                                // The cancelled bill may be a staff reschedule bill: read the online booking of its origin.
+                                com.divudi.core.entity.OnlineBooking ob = com.divudi.core.entity.BillSession.onlineBookingOfBill(b.getBilledBill());
+                                if (ob != null) {
+                                    patientName = ob.getPatientName();
+                                } else {
+                                    patientName = (b.getPatient() != null && b.getPatient().getPerson() != null) ? b.getPatient().getPerson().getNameWithTitle() : "";
+                                }
                                 } else {
                                     patientName = (b.getPatient() != null && b.getPatient().getPerson() != null) ? b.getPatient().getPerson().getNameWithTitle() : "";
                                 }

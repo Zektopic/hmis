@@ -16,6 +16,7 @@ import com.divudi.core.data.FeeType;
 import com.divudi.core.data.HistoryType;
 import com.divudi.core.data.OnlineBookingStatus;
 import com.divudi.core.data.PaymentMethod;
+import com.divudi.core.data.InstitutionType;
 import com.divudi.core.data.PersonInstitutionType;
 import com.divudi.core.data.ReportTemplateRow;
 import com.divudi.core.data.ReportTemplateRowBundle;
@@ -59,6 +60,7 @@ import com.divudi.core.facade.BillFacade;
 import com.divudi.core.facade.BillFeeFacade;
 import com.divudi.core.facade.BillSessionFacade;
 import com.divudi.core.facade.DepartmentFacade;
+import com.divudi.core.facade.InstitutionFacade;
 import com.divudi.core.facade.ServiceSessionFacade;
 import com.divudi.core.facade.SessionInstanceFacade;
 import com.divudi.core.facade.StaffFacade;
@@ -70,6 +72,7 @@ import java.text.SimpleDateFormat;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Calendar;
+import java.util.Collections;
 import java.util.Date;
 import java.util.HashMap;
 import java.util.HashSet;
@@ -110,6 +113,47 @@ public class ChannelReportTemplateController implements Serializable {
     private List<WeekdayDisplay> weekdayDisplays;
     List<String> billTypeInOBReport;
     String selectedBillTypeInOBReport;
+    @EJB
+    private InstitutionFacade institutionFacade;
+    private List<Institution> selectedOnlineBookingAgents;
+    private List<Institution> onlineBookingAgentsForFilter;
+
+    public List<Institution> getOnlineBookingAgentsForFilter() {
+        if (onlineBookingAgentsForFilter == null) {
+            Map<String, Object> pm = new HashMap<>();
+            pm.put("ret", false);
+            pm.put("type", InstitutionType.OnlineBookingAgent);
+            onlineBookingAgentsForFilter = institutionFacade.findByJpql(
+                    "select i from Institution i where i.retired=:ret and i.inactive=false"
+                    + " and i.institutionType=:type order by i.name", pm);
+        }
+        return onlineBookingAgentsForFilter;
+    }
+
+    public List<Institution> getSelectedOnlineBookingAgents() {
+        return selectedOnlineBookingAgents;
+    }
+
+    public void setSelectedOnlineBookingAgents(List<Institution> selectedOnlineBookingAgents) {
+        this.selectedOnlineBookingAgents = selectedOnlineBookingAgents;
+    }
+
+    private String selectedOnlineBookingAgentNames() {
+        if (selectedOnlineBookingAgents == null || selectedOnlineBookingAgents.isEmpty()) {
+            return "All";
+        }
+        List<String> names = new ArrayList<>();
+        for (Institution a : selectedOnlineBookingAgents) {
+            names.add(a.getName());
+        }
+        return String.join(", ", names);
+    }
+
+    private String processedOnlineBookingAgentNames = "All";
+
+    public String getSelectedOnlineBookingAgentNamesText() {
+        return processedOnlineBookingAgentNames;
+    }
 
     public String getSelectedBillTypeInOBReport() {
         return selectedBillTypeInOBReport;
@@ -133,6 +177,32 @@ public class ChannelReportTemplateController implements Serializable {
 
     public void setBillTypeInOBReport(List<String> billTypeInOBReport) {
         this.billTypeInOBReport = billTypeInOBReport;
+    }
+
+    public static final String OB_REPORT_TYPE_BOOKED_DATE = "Booked Date";
+    public static final String OB_REPORT_TYPE_APPOINTMENT_DATE = "Appointment Date";
+    private static final List<String> OB_REPORT_TYPES = Collections.unmodifiableList(Arrays.asList(OB_REPORT_TYPE_BOOKED_DATE, OB_REPORT_TYPE_APPOINTMENT_DATE));
+    private String selectedReportTypeInOBReport = OB_REPORT_TYPE_BOOKED_DATE;
+    // The report type used by the last Process, shown in the table and print headers.
+    private String generatedReportTypeInOBReport;
+
+    public String getGeneratedReportTypeInOBReport() {
+        return generatedReportTypeInOBReport;
+    }
+
+    public List<String> getReportTypesInOBReport() {
+        return OB_REPORT_TYPES;
+    }
+
+    public String getSelectedReportTypeInOBReport() {
+        if (selectedReportTypeInOBReport == null) {
+            selectedReportTypeInOBReport = OB_REPORT_TYPE_BOOKED_DATE;
+        }
+        return selectedReportTypeInOBReport;
+    }
+
+    public void setSelectedReportTypeInOBReport(String selectedReportTypeInOBReport) {
+        this.selectedReportTypeInOBReport = selectedReportTypeInOBReport;
     }
 
     double netTotal;
@@ -270,6 +340,7 @@ public class ChannelReportTemplateController implements Serializable {
 
     public String navigateToOnlineBookings() {
         bundle = new ReportTemplateRowBundle();
+        onlineBookingAgentsForFilter = null;
         return "/channel/reports/online_session_booking_count?faces-redirect=true";
     }
 
@@ -712,11 +783,7 @@ public class ChannelReportTemplateController implements Serializable {
                 completedPatientCount++;
             }
 
-            // An API booking is counted by its completed bill, which has no paidBillSession of its own (#24927)
-            boolean apiCompleted = bs.getBill() != null
-                    && bs.getBill().getBillTypeAtomic() == BillTypeAtomic.CHANNEL_BOOKING_FOR_PAYMENT_ONLINE_COMPLETED_PAYMENT;
-
-            if (bs.getPaidBillSession() != null || apiCompleted) {
+            if (ChannelBookingCountRules.isPaid(bs)) {
                 paidPatientCount++;
             }
 
@@ -729,7 +796,7 @@ public class ChannelReportTemplateController implements Serializable {
                     refundedPatientCount++;
                 }
 
-                if (bs.getPaidBillSession() == null && !Boolean.TRUE.equals(bs.getBill().isCancelled()) && !apiCompleted) {
+                if (ChannelBookingCountRules.isOnCall(bs)) {
                     onCallPatientCount++;
                 }
             }
@@ -1066,6 +1133,7 @@ public class ChannelReportTemplateController implements Serializable {
     public void generateOnlineSessionBookingsReport() {
         onlineBookingDetialRows = new ArrayList<>();
         totalNetTotalInOBReport = 0.0;
+        processedOnlineBookingAgentNames = selectedOnlineBookingAgentNames();
         String j;
         Map m = new HashMap();
         rows = new ArrayList<>();
@@ -1078,7 +1146,7 @@ public class ChannelReportTemplateController implements Serializable {
                 + " COALESCE(ob.phoneNo, ''), COALESCE(b.creditCompany.name, ''), "
                 + " b.cancelled, b.refunded, bs.absent, "
                 + " ob.onlineBookingStatus, "
-                + " b.paidAmount) "
+                + " b.paidAmount, b.createdAt) "
                 + " from BillSession bs "
                 + " left join bs.bill b "
                 + " left join b.referenceBill rb "
@@ -1086,8 +1154,20 @@ public class ChannelReportTemplateController implements Serializable {
                 + " left join b.staff s "
                 + " where bs.retired = false "
                 + " and b.creditCompany is not null "
-                + " and b.billTypeAtomic = :bta"
-                + " and b.createdAt between :fd and :td ";
+                + " and b.billTypeAtomic = :bta";
+
+        generatedReportTypeInOBReport = getSelectedReportTypeInOBReport();
+        boolean appointmentDateMode = OB_REPORT_TYPE_APPOINTMENT_DATE.equals(generatedReportTypeInOBReport);
+        if (appointmentDateMode) {
+            // Session dates carry no time, so cover the whole From and To days.
+            j += " and bs.sessionDate between :fd and :td ";
+            m.put("fd", CommonFunctions.getStartOfDay(getFromDate()));
+            m.put("td", CommonFunctions.getEndOfDay(getToDate()));
+        } else {
+            j += " and b.createdAt between :fd and :td ";
+            m.put("fd", getFromDate());
+            m.put("td", getToDate());
+        }
 
         if (institution != null) {
             m.put("ins", institution);
@@ -1109,6 +1189,15 @@ public class ChannelReportTemplateController implements Serializable {
             m.put("staff", staff);
         }
 
+        if (selectedOnlineBookingAgents != null && !selectedOnlineBookingAgents.isEmpty()) {
+            List<Long> agentIds = new ArrayList<>();
+            for (Institution a : selectedOnlineBookingAgents) {
+                agentIds.add(a.getId());
+            }
+            j += " and b.creditCompany.id in :agentIds ";
+            m.put("agentIds", agentIds);
+        }
+
         if(selectedBillTypeInOBReport != null){
             switch (selectedBillTypeInOBReport) {
                 case "Cancelled":
@@ -1128,10 +1217,12 @@ public class ChannelReportTemplateController implements Serializable {
             }
         }
 
-        j += " order by b.createdAt desc";
+        if (appointmentDateMode) {
+            j += " order by bs.sessionDate desc, b.createdAt desc";
+        } else {
+            j += " order by b.createdAt desc";
+        }
 
-        m.put("fd", getFromDate());
-        m.put("td", getToDate());
         m.put("bta", BillTypeAtomic.CHANNEL_BOOKING_FOR_PAYMENT_ONLINE_COMPLETED_PAYMENT);
 
         onlineBookingDetialRows = (List<OnlineBookingDetialRow>) billFacade.findLightsByJpql(j, m, TemporalType.TIMESTAMP);
@@ -8132,6 +8223,8 @@ public class ChannelReportTemplateController implements Serializable {
         params.put("To Date", getToDate());
         params.put("Institution", institution != null ? institution.getName() : "All Institutions");
         params.put("Bill Type", selectedBillTypeInOBReport != null ? selectedBillTypeInOBReport : "All");
+        params.put("Report Type", getSelectedReportTypeInOBReport());
+        params.put("Agents", processedOnlineBookingAgentNames);
 
         return params;
     }
@@ -8235,6 +8328,12 @@ public class ChannelReportTemplateController implements Serializable {
         private boolean absent;
         private OnlineBookingStatus onlineBookingStatus;
         private double paidAmount;
+        private Date bookedDate;
+
+        public OnlineBookingDetialRow(Long billId, String billDeptId, Date sessionDate, String sessionName, String consultantName, Title cosultantTitle, String consultantSpeciality, String patientName, String patientPhone, String agentName, boolean billCancelled, boolean billRefunded, boolean absent, OnlineBookingStatus onlineBookingStatus, double paidAmount, Date bookedDate) {
+            this(billId, billDeptId, sessionDate, sessionName, consultantName, cosultantTitle, consultantSpeciality, patientName, patientPhone, agentName, billCancelled, billRefunded, absent, onlineBookingStatus, paidAmount);
+            this.bookedDate = bookedDate;
+        }
 
         public OnlineBookingDetialRow(Long billId, String billDeptId, Date sessionDate, String sessionName, String consultantName, Title cosultantTitle, String consultantSpeciality, String patientName, String patientPhone, String agentName, boolean billCancelled, boolean billRefunded, boolean absent, OnlineBookingStatus onlineBookingStatus, double paidAmount) {
             this.billId = billId;
@@ -8369,6 +8468,14 @@ public class ChannelReportTemplateController implements Serializable {
 
         public void setPaidAmount(double paidAmount) {
             this.paidAmount = paidAmount;
+        }
+
+        public Date getBookedDate() {
+            return bookedDate;
+        }
+
+        public void setBookedDate(Date bookedDate) {
+            this.bookedDate = bookedDate;
         }
     }
 }

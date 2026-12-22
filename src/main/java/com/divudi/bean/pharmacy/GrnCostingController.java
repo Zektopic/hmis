@@ -1378,8 +1378,8 @@ public class GrnCostingController implements Serializable {
             double receivedFreeQty = Math.abs(grnFreeQtyMap.getOrDefault(poItemId, 0.0))
                     - Math.abs(grnCancelledFreeQtyMap.getOrDefault(poItemId, 0.0));
 
-            double remains = Math.abs(pbiInApprovedOrder.getQty()) - Math.abs(receivedQty);
-            double remainFreeQty = pbiInApprovedOrder.getFreeQty() - Math.abs(receivedFreeQty);
+            double remains = Math.max(0.0, Math.abs(pbiInApprovedOrder.getQty()) - Math.abs(receivedQty));
+            double remainFreeQty = Math.max(0.0, pbiInApprovedOrder.getFreeQty() - Math.abs(receivedFreeQty));
 
             if (remains > 0 || remainFreeQty > 0) {
                 BillItem newlyCreatedBillItemForGrn = new BillItem();
@@ -1490,8 +1490,8 @@ public class GrnCostingController implements Serializable {
 
         for (BillItem importBi : importGrnBill.getBillItems()) {
             PharmaceuticalBillItem i = importBi.getPharmaceuticalBillItem();
-            double remains = i.getQty() - calculateRemainigQtyFromOrder(i);
-            double remainFreeQty = i.getFreeQty() - calculateRemainingFreeQtyFromOrder(i);
+            double remains = Math.max(0.0, i.getQty() - calculateRemainigQtyFromOrder(i));
+            double remainFreeQty = Math.max(0.0, i.getFreeQty() - calculateRemainingFreeQtyFromOrder(i));
 
             if (remains > 0 || remainFreeQty > 0) {
                 BillItem bi = new BillItem();
@@ -2043,6 +2043,12 @@ public class GrnCostingController implements Serializable {
             return;
         }
         recalculateFinancialsBeforeAddingBillItem(f);
+
+        // Same message as the save check; warning only, the rate is not changed.
+        String purchaseAboveRetailWarning = purchaseAboveRetailMessage(java.util.Collections.singletonList(tmp));
+        if (!purchaseAboveRetailWarning.isEmpty()) {
+            JsfUtil.addErrorMessage(purchaseAboveRetailWarning);
+        }
 
         // Redistribute bill discount after retail rate changes (even if discount is 0 to clear previous distributions)
         ensureBillDiscountSynchronization();
@@ -2983,6 +2989,12 @@ public class GrnCostingController implements Serializable {
         if (!isAuthorized("REQUEST_WITH_SAVE_APPROVE", "PharmacyGrnSave")) {
             return;
         }
+        syncLinesWithSubmittedRates();
+        String purchaseAboveRetailMsg = purchaseAboveRetailMessage(getBillItems());
+        if (!purchaseAboveRetailMsg.isEmpty()) {
+            JsfUtil.addErrorMessage(purchaseAboveRetailMsg);
+            return;
+        }
         doRequestWithSaveApprove();
     }
 
@@ -3132,6 +3144,9 @@ public class GrnCostingController implements Serializable {
         }
 
         // Validate required fields for finalization
+        // Bring the lines up to date with the submitted values first, so the invoice
+        // difference below is checked against the recalculated total.
+        syncLinesWithSubmittedRates();
         if (Math.abs(difference) > 1) {
             JsfUtil.addErrorMessage("The invoice does not match..! Check again");
             return;
@@ -3228,7 +3243,12 @@ public class GrnCostingController implements Serializable {
         }
 
         if (checkItemBatch(billItems)) {
-            msg = "Please Fill Batch deatail and Sale Price to All Item";
+            msg = "Please Fill Batch detail and Sale Price to All Item";
+        }
+
+        String purchaseAboveRetailMsg = purchaseAboveRetailMessage(billItems);
+        if (!purchaseAboveRetailMsg.isEmpty()) {
+            msg = purchaseAboveRetailMsg;
         }
 
         if (b.getReferenceInstitution() == null) {
@@ -3343,21 +3363,76 @@ public class GrnCostingController implements Serializable {
 
             double previouslyReceivedQty = calculateRemainigQtyFromOrder(poItem);
             double previouslyReceivedFreeQty = calculateRemainingFreeQtyFromOrder(poItem);
+            // Remaining is floored at 0 (#25284): once an earlier GRN has
+            // over-received, a line clamped to 0 is valid and must pass, while
+            // any positive quantity is still refused.
+            double remainingQty = Math.max(0.0, orderedQty - previouslyReceivedQty);
+            double remainingFreeQty = Math.max(0.0, orderedFreeQty - previouslyReceivedFreeQty);
 
-            if (orderedQty < previouslyReceivedQty + currentGrnQty) {
+            if (currentGrnQty > remainingQty) {
                 return "Item " + itemName + " cannot receive " + currentGrnQty
                         + " as it exceeds ordered quantity. Ordered: " + orderedQty + ", Already received: " + previouslyReceivedQty
-                        + ", Remaining: " + (orderedQty - previouslyReceivedQty);
+                        + ", Remaining: " + remainingQty;
             }
 
-            if (enableFreeQtyValidation && orderedFreeQty < previouslyReceivedFreeQty + currentGrnFreeQty) {
+            if (enableFreeQtyValidation && currentGrnFreeQty > remainingFreeQty) {
                 return "Item " + itemName + " cannot receive " + currentGrnFreeQty
                         + " free quantity as it exceeds ordered free quantity. Ordered free: " + orderedFreeQty
                         + ", Already received free: " + previouslyReceivedFreeQty
-                        + ", Remaining free: " + (orderedFreeQty - previouslyReceivedFreeQty);
+                        + ", Remaining free: " + remainingFreeQty;
             }
         }
 
+        return "";
+    }
+
+    /**
+     * Brings every line up to date with the values submitted by the page (a Save, Finalize or
+     * Approve post can arrive before the Retail box blur ajax has run), the same steps the
+     * retail and purchase rate listeners run. Called before the rate check at those actions.
+     */
+    private void syncLinesWithSubmittedRates() {
+        boolean any = false;
+        for (BillItem bi : getBillItems()) {
+            if (bi == null || bi.isRetired() || bi.getBillItemFinanceDetails() == null) {
+                continue;
+            }
+            recalculateFinancialsBeforeAddingBillItem(bi.getBillItemFinanceDetails());
+            any = true;
+        }
+        if (!any) {
+            return;
+        }
+        ensureBillDiscountSynchronization();
+        calculateBillTotalsFromItems();
+        distributeProportionalBillValuesToItems(getBillItems(), getGrnBill());
+        recalculateProfitMarginsForAllItems();
+        calDifference();
+    }
+
+    /**
+     * Message for the first received line whose net purchase rate per unit is higher than its
+     * retail rate per unit, or an empty string when every line is fine. This is a hard block at
+     * save, finalize and approve; it does not read the Direct Purchase option "Allow Retail Rate
+     * Below Purchase Rate in Pharmacy Purchasing".
+     */
+    private String purchaseAboveRetailMessage(List<BillItem> list) {
+        if (list == null) {
+            return "";
+        }
+        for (BillItem i : list) {
+            if (i == null || i.isRetired()) {
+                continue;
+            }
+            PharmaceuticalBillItem ph = i.getPharmaceuticalBillItem();
+            if (ph == null) {
+                continue;
+            }
+            if (ph.getQty() != 0.0 && ph.getPurchaseRate() > ph.getRetailRate()) {
+                String name = i.getItem() == null ? "an item" : i.getItem().getName();
+                return "Purchase rate is higher than the retail rate for " + name + ".";
+            }
+        }
         return "";
     }
 
@@ -3372,9 +3447,6 @@ public class GrnCostingController implements Serializable {
                 if (ph.getDoe() == null || ph.getStringValue() == null || ph.getStringValue().trim().isEmpty()) {
                     return true;
                 }
-            }
-            if (ph.getQty() != 0.0 && ph.getPurchaseRate() > ph.getRetailRate()) {
-                return true;
             }
 
         }
@@ -3404,6 +3476,9 @@ public class GrnCostingController implements Serializable {
         }
 
         // Validate required fields for finalization
+        // Bring the lines up to date with the submitted values first, so the invoice
+        // difference below is checked against the recalculated total.
+        syncLinesWithSubmittedRates();
         if (Math.abs(difference) > 1) {
             JsfUtil.addErrorMessage("The invoice does not match..! Check again");
             return;
@@ -3473,7 +3548,7 @@ public class GrnCostingController implements Serializable {
         // Handle Institution ID generation separately
         String insId;
         if (billNumberGenerationStrategyForInstitutionIdIsPrefixInsYearCount) {
-            insId = getBillNumberBean().institutionBillNumberGeneratorYearlyWithPrefixInsYearCountInstitutionWide(
+            insId = (billNumberGenerationStrategyForDepartmentIdIsPrefixInsYearCount) ? deptId : getBillNumberBean().institutionBillNumberGeneratorYearlyWithPrefixInsYearCountInstitutionWide(
                     sessionController.getDepartment(),
                     BillTypeAtomic.PHARMACY_GRN
             );
@@ -3530,8 +3605,10 @@ public class GrnCostingController implements Serializable {
                         if (poPbi != null) {
                             //getRemainingQty() is double, can NOT be null
                             //At this point grnBillItem.getPharmaceuticalBillItem() is NOT null as it is used above. its getQty is double, so can not be null
-                            poPbi.setRemainingQty(Math.abs(poPbi.getRemainingQty()) - Math.abs(grnBillItem.getPharmaceuticalBillItem().getQty()));
-                            poPbi.setRemainingFreeQty(Math.abs(poPbi.getRemainingFreeQty()) - Math.abs(grnBillItem.getPharmaceuticalBillItem().getFreeQty()));
+                            double currentRemaining = Math.max(0.0, poPbi.getRemainingQty());
+                            double currentRemainingFree = Math.max(0.0, poPbi.getRemainingFreeQty());
+                            poPbi.setRemainingQty(Math.max(0.0, currentRemaining - Math.abs(grnBillItem.getPharmaceuticalBillItem().getQty())));
+                            poPbi.setRemainingFreeQty(Math.max(0.0, currentRemainingFree - Math.abs(grnBillItem.getPharmaceuticalBillItem().getFreeQty())));
                             poPbi.setCompletedQty(Math.abs(poPbi.getCompletedQty()) + Math.abs(grnBillItem.getPharmaceuticalBillItem().getQty()));
                             poPbi.setCompletedFreeQty(Math.abs(poPbi.getCompletedFreeQty()) + Math.abs(grnBillItem.getPharmaceuticalBillItem().getFreeQty()));
                             billItemFacade.editAndCommit(poBillItem);

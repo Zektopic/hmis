@@ -61,6 +61,7 @@ import com.divudi.bean.membership.PaymentSchemeController;
 import com.divudi.core.data.BillTypeAtomic;
 import com.divudi.core.data.dataStructure.ComponentDetail;
 import com.divudi.core.util.CommonFunctions;
+import com.divudi.service.MultiplePaymentSplitService;
 import com.divudi.service.StaffService;
 import com.divudi.core.entity.Payment;
 import com.divudi.core.facade.PaymentFacade;
@@ -288,6 +289,12 @@ public class ChannelBillController implements Serializable {
         getBillSession().getBill().setPaidBill(b);
         getBillFacade().edit(getBillSession().getBill());
 
+        if (getBillSession() != null && getBillSession().getBillItem() != null && getBillSession().getBillItem().getBill() != null) {
+            getBillSession().getBillItem().getBill().setPaidAmount(b.getPaidAmount());
+            getBillSession().getBillItem().getBill().setBalance(0.0);
+            getBillSession().getBillItem().getBill().setPaidBill(b);
+        }
+
         b.setSingleBillItem(bi);
         b.setSingleBillSession(bs);
         getBillFacade().edit(b);
@@ -400,6 +407,7 @@ public class ChannelBillController implements Serializable {
                 multiplePaymentMethodTotalValue += cd.getPaymentMethodData().getEwallet().getTotalValue();
                 multiplePaymentMethodTotalValue += cd.getPaymentMethodData().getPatient_deposit().getTotalValue();
                 multiplePaymentMethodTotalValue += cd.getPaymentMethodData().getSlip().getTotalValue();
+                multiplePaymentMethodTotalValue += cd.getPaymentMethodData().getOnlineSettlement().getTotalValue();
             }
             double differenceOfBillTotalAndPaymentValue = getBillSession().getBill().getTotal() - multiplePaymentMethodTotalValue;
             differenceOfBillTotalAndPaymentValue = Math.abs(differenceOfBillTotalAndPaymentValue);
@@ -513,17 +521,26 @@ public class ChannelBillController implements Serializable {
                         p.setPaidValue(cd.getPaymentMethodData().getCash().getTotalValue());
                         break;
                     case ewallet:
-
+                    case OnlineSettlement:
+                        // Each part keeps its own amount, so reports show it under its own method
+                        p.setPaidValue(MultiplePaymentSplitService.lineAmount(cd));
+                        break;
+                    case Slip:
+                        p.setPaidValue(MultiplePaymentSplitService.lineAmount(cd));
+                        p.setBank(cd.getPaymentMethodData().getSlip().getInstitution());
+                        p.setRealizedAt(cd.getPaymentMethodData().getSlip().getDate());
+                        break;
                     case Agent:
                     case Credit:
                         p.setInstitution(creditCompany);
+                        break;
                     case PatientDeposit:
-                    case Slip:
                     case OnCall:
-                    case OnlineSettlement:
                     case Staff:
                     case YouOweMe:
                     case MultiplePaymentMethods:
+                    default:
+                        break;
                 }
 
                 paymentFacade.create(p);
@@ -661,7 +678,7 @@ public class ChannelBillController implements Serializable {
         if (getBillSession().getBill().getPaymentMethod() == PaymentMethod.Credit) {
             if (getBillSession().getBill().getFromInstitution() != null
                     && getBillSession().getBill().getFromInstitution().getBallance()
-                    - getBillSession().getBill().getTotal() < -getBillSession().getBill().getFromInstitution().getAllowedCredit()) {
+                    - getBillSession().getBill().getTotal() < -getBillSession().getBill().getFromInstitution().getAllowedCreditLimit()) {
                 JsfUtil.addErrorMessage("Agency Balance is Not Enough");
                 return true;
             }
@@ -1063,6 +1080,9 @@ public class ChannelBillController implements Serializable {
     }
 
     public void channelBookingCancel() {
+        if (getBillSession() != null && com.divudi.core.util.CancellationBillCheck.refuse(getBillSession().getBill())) {
+            return;
+        }
         if (billSession.getBill().getBillType() == BillType.ChannelAgent) {
             cancelAgentPaidBill();
             return;
@@ -1112,6 +1132,9 @@ public class ChannelBillController implements Serializable {
     }
 
     public void cancelCashFlowBill() {
+        if (getBillSession() != null && com.divudi.core.util.CancellationBillCheck.refuse(getBillSession().getBill())) {
+            return;
+        }
         if (errorCheckCancelling()) {
             return;
         }
@@ -1122,6 +1145,9 @@ public class ChannelBillController implements Serializable {
     }
 
     public void cancelBookingBill() {
+        if (getBillSession() != null && com.divudi.core.util.CancellationBillCheck.refuse(getBillSession().getBill())) {
+            return;
+        }
         if (errorCheckCancelling()) {
             return;
         }
@@ -1140,6 +1166,9 @@ public class ChannelBillController implements Serializable {
     }
 
     public void cancelAgentPaidBill() {
+        if (getBillSession() != null && com.divudi.core.util.CancellationBillCheck.refuse(getBillSession().getBill())) {
+            return;
+        }
         if (getBillSession() == null) {
             JsfUtil.addErrorMessage("No BillSession");
             return;
@@ -1191,6 +1220,9 @@ public class ChannelBillController implements Serializable {
     }
 
     public void cancelCreditPaidBill() {
+        if (getBillSession() != null && com.divudi.core.util.CancellationBillCheck.refuse(getBillSession().getBill())) {
+            return;
+        }
         if (getBillSession() == null) {
             JsfUtil.addErrorMessage("No BillSession");
             return;
@@ -2129,7 +2161,7 @@ public class ChannelBillController implements Serializable {
                 return true;
             }
 
-            if (institution.getBallance() - amount < 0 - institution.getAllowedCredit()) {
+            if (institution.getBallance() - amount < 0 - institution.getAllowedCreditLimit()) {
                 errorText = "Agency Balance is Not Enough";
                 JsfUtil.addErrorMessage("Agency Balance is Not Enough");
                 return true;
@@ -2203,7 +2235,7 @@ public class ChannelBillController implements Serializable {
                 return true;
             }
 
-            if (institution.getBallance() - amount < 0 - institution.getAllowedCredit()) {
+            if (institution.getBallance() - amount < 0 - institution.getAllowedCreditLimit()) {
                 errorText = "Agency Balance is Not Enough";
                 JsfUtil.addErrorMessage("Agency Balance is Not Enough");
                 return true;
@@ -3003,7 +3035,7 @@ public class ChannelBillController implements Serializable {
         }
 
         if (isForiegn()) {
-            if (bookingController.getSelectedServiceSession().getOriginatingSession().getTotalFfee() > (institution.getBallance() + institution.getAllowedCredit())) {
+            if (bookingController.getSelectedServiceSession().getOriginatingSession().getTotalFfee() > (institution.getBallance() + institution.getAllowedCreditLimit())) {
                 JsfUtil.addErrorMessage("Please Increase Credit Limit or Balance");
                 activeCreditLimitPannel = true;
                 return;
@@ -3011,7 +3043,7 @@ public class ChannelBillController implements Serializable {
         }
 
         if (!isForiegn()) {
-            if (bookingController.getSelectedServiceSession().getOriginatingSession().getTotalFee() > (institution.getBallance() + institution.getAllowedCredit())) {
+            if (bookingController.getSelectedServiceSession().getOriginatingSession().getTotalFee() > (institution.getBallance() + institution.getAllowedCreditLimit())) {
                 JsfUtil.addErrorMessage("Please Increase Credit Limit or Balance");
                 activeCreditLimitPannel = true;
                 return;
@@ -3401,6 +3433,10 @@ public class ChannelBillController implements Serializable {
 
     public void setPaymentFacade(PaymentFacade paymentFacade) {
         this.paymentFacade = paymentFacade;
+    }
+
+    public boolean isBillACancellationBill() {
+        return getBillSession() != null && com.divudi.core.util.CancellationBillCheck.isCancellationBill(getBillSession().getBill());
     }
 
 }

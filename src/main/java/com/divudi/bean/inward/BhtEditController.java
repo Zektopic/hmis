@@ -14,6 +14,7 @@ import com.divudi.bean.common.ControllerWithPatient;
 import com.divudi.bean.common.SessionController;
 import com.divudi.bean.common.WebUserController;
 import com.divudi.core.util.JsfUtil;
+import com.divudi.service.inward.AdmissionCancellationRules;
 import com.divudi.service.inward.AdmissionGuardianRules;
 import com.divudi.core.data.BillTypeAtomic;
 import com.divudi.core.data.PaymentMethod;
@@ -28,11 +29,14 @@ import com.divudi.core.entity.Bill;
 import com.divudi.core.entity.Patient;
 import com.divudi.core.entity.Person;
 import com.divudi.core.entity.Speciality;
+import com.divudi.core.entity.Staff;
 import com.divudi.core.entity.inward.Admission;
+import com.divudi.core.entity.inward.AdmissionCancellationReason;
 import com.divudi.core.entity.inward.EncounterComponent;
 import com.divudi.core.entity.inward.PatientRoom;
 import com.divudi.core.facade.AdmissionFacade;
 import com.divudi.core.facade.BillFacade;
+import com.divudi.core.facade.PatientEncounterFacade;
 import com.divudi.core.facade.PatientFacade;
 import com.divudi.core.facade.PatientRoomFacade;
 import com.divudi.core.facade.PersonFacade;
@@ -40,9 +44,13 @@ import com.divudi.core.facade.RoomFacade;
 import com.divudi.core.util.CommonFunctions;
 import java.io.Serializable;
 import java.util.ArrayList;
+import java.util.Calendar;
 import java.util.Date;
 import java.util.HashMap;
 import java.util.List;
+import java.util.logging.Level;
+import java.util.logging.Logger;
+import com.divudi.service.AdmissionFinalBillCheck;
 import javax.ejb.EJB;
 import javax.enterprise.context.SessionScoped;
 import javax.faces.component.UIComponent;
@@ -117,6 +125,8 @@ public class BhtEditController implements Serializable, ControllerWithPatient {
     @EJB
     private BillFacade billFacade;
     @EJB
+    PatientEncounterFacade patientEncounterFacade;
+    @EJB
     EmailFacade emailFacade;
     @EJB
     AuditService auditService;
@@ -146,6 +156,9 @@ public class BhtEditController implements Serializable, ControllerWithPatient {
     private boolean admissionEditFormReady;
     String selectText = "";
     String comment;
+    /** Cancellation reason from the admin list and who decided the cancellation (#25745). */
+    private AdmissionCancellationReason cancellationReason;
+    private Staff cancellationDecidedBy;
 
     private Institution institution;
 
@@ -167,13 +180,19 @@ public class BhtEditController implements Serializable, ControllerWithPatient {
     
     // <editor-fold defaultstate="collapsed" desc="Functons">
     public void addPatientAllergy() {
-        if (currentPatientAllergy == null || currentPatientAllergy.getItemValue() == null) {
+        if (currentPatientAllergy == null) {
             JsfUtil.addErrorMessage("Please select the allergy drug.");
             return;
         }
-        if (currentPatientAllergy.getPatient() == null) {
-            currentPatientAllergy.setPatient(getCurrent().getPatient());
+        String allergyError = currentPatientAllergy.validateAllergyInputs();
+        if (allergyError != null) {
+            JsfUtil.addErrorMessage(allergyError);
+            return;
         }
+        currentPatientAllergy.applyAllergyInputs();
+        // Always the admission on this page: a form object created for an earlier
+        // admission may still carry that patient.
+        currentPatientAllergy.setPatient(getCurrent().getPatient());
         if (currentPatientAllergy.getClinicalFindingValueType() == null) {
             currentPatientAllergy.setClinicalFindingValueType(ClinicalFindingValueType.PatientAllergy);
         }
@@ -193,8 +212,9 @@ public class BhtEditController implements Serializable, ControllerWithPatient {
         if (pa == null) {
             return m;
         }
-        m.put("allergy", pa.getItemValue() != null ? pa.getItemValue().getName() : null);
-        m.put("value", pa.getStringValue());
+        m.put("allergyType", pa.getAllergyTypeLabel());
+        m.put("allergy", pa.getAllergyName());
+        m.put("value", pa.getAllergyRemark());
         m.put("retired", pa.isRetired());
         return m;
     }
@@ -234,9 +254,9 @@ public class BhtEditController implements Serializable, ControllerWithPatient {
         }
         patientAllergies = new ArrayList<>();
         Map params = new HashMap<>();
-        String s = "SELECT c FROM ClinicalFindingValue c WHERE c.retired = false AND c.patient = :pt AND c.clinicalFindingValueType = :type";
+        String s = "SELECT c FROM ClinicalFindingValue c WHERE c.retired = false AND c.patient = :pt AND c.clinicalFindingValueType in :types";
         params.put("pt", pt);
-        params.put("type", ClinicalFindingValueType.PatientAllergy);
+        params.put("types", ClinicalFindingValueType.patientAllergyTypes());
         patientAllergies = clinicalFindingValueFacade.findByJpql(s, params);
         patientAllergiesLoadedForPatientId = pt.getId();
     }
@@ -269,6 +289,9 @@ public class BhtEditController implements Serializable, ControllerWithPatient {
      * intentional by design, not a bug (ref: issue #24471).
      */
     public void removeCreditCompany(EncounterCreditCompany ecc) {
+        if (!creditCompanyChangeAllowed()) {
+            return;
+        }
         boolean removingPrimary = current.getCreditCompany() != null
                 && ecc.getInstitution() != null
                 && current.getCreditCompany().equals(ecc.getInstitution());
@@ -294,7 +317,8 @@ public class BhtEditController implements Serializable, ControllerWithPatient {
         encounterCreditCompanys = new ArrayList<>();
         String sql = "select ecc from EncounterCreditCompany ecc"
                 + "  where ecc.retired=false "
-                + " and ecc.patientEncounter=:pEnc ";
+                + " and ecc.patientEncounter=:pEnc "
+                + " order by ecc.id ";
         HashMap hm = new HashMap();
         hm.put("pEnc", current);
         encounterCreditCompanys = encounterCreditCompanyFacade.findByJpql(sql, hm);
@@ -310,6 +334,9 @@ public class BhtEditController implements Serializable, ControllerWithPatient {
             JsfUtil.addErrorMessage("Please select a credit company");
             return;
         }
+        if (!creditCompanyChangeAllowed()) {
+            return;
+        }
         newEncounterCreditCompany.setPatientEncounter(current);
         newEncounterCreditCompany.setCreatedAt(new Date());
         newEncounterCreditCompany.setCreater(sessionController.getLoggedUser());
@@ -320,11 +347,92 @@ public class BhtEditController implements Serializable, ControllerWithPatient {
                 sessionController.getLoggedUser(),
                 "EncounterCreditCompany", newEncounterCreditCompany.getId());
         encounterCreditCompanys.add(newEncounterCreditCompany);
-        if (current.getCreditCompany() == null) {
-            current.setCreditCompany(newEncounterCreditCompany.getInstitution());
+        // Issue #26077 follow-up: the admission's company follows the first company
+        // in the added list, so adding the right company replaces a wrong one.
+        syncAdmissionCompanyWithList();
+        newEncounterCreditCompany = new EncounterCreditCompany();
+        JsfUtil.addSuccessMessage("Credit company added");
+    }
+
+    private void syncAdmissionCompanyWithList() {
+        if (encounterCreditCompanys == null || encounterCreditCompanys.isEmpty()) {
+            return;
+        }
+        // Replace only a missing or unlisted company; a valid company that is in
+        // the list stays as the billed company.
+        if (current.getCreditCompany() != null && getUnlistedAdmissionCompany() == null) {
+            return;
+        }
+        Institution first = encounterCreditCompanys.get(0).getInstitution();
+        if (first != null && !first.equals(current.getCreditCompany())) {
+            current.setCreditCompany(first);
             getEjbFacade().edit(current);
         }
-        newEncounterCreditCompany = new EncounterCreditCompany();
+    }
+
+    /**
+     * The company set on the admission when it is not in the added list (an
+     * admission made before issue #26077 was fixed); null when there is none.
+     * Existing data is not changed by showing it.
+     */
+    public Institution getUnlistedAdmissionCompany() {
+        if (current == null || current.getCreditCompany() == null) {
+            return null;
+        }
+        if (encounterCreditCompanys != null) {
+            for (EncounterCreditCompany e : encounterCreditCompanys) {
+                if (current.getCreditCompany().equals(e.getInstitution())) {
+                    return null;
+                }
+            }
+        }
+        return current.getCreditCompany();
+    }
+
+    /**
+     * Clears the admission's company that was never added to the list. Runs only
+     * when the user clicks the button.
+     */
+    public void clearUnlistedAdmissionCompany() {
+        Institution unlisted = getUnlistedAdmissionCompany();
+        if (unlisted == null || !creditCompanyChangeAllowed()) {
+            return;
+        }
+        Map<String, Object> before = new HashMap<>();
+        before.put("admissionCreditCompany", unlisted.getName());
+        current.setCreditCompany(null);
+        getEjbFacade().edit(current);
+        syncAdmissionCompanyWithList();
+        Map<String, Object> after = new HashMap<>();
+        after.put("admissionCreditCompany",
+                current.getCreditCompany() != null ? current.getCreditCompany().getName() : null);
+        auditService.logEncounterAudit(current, "Admission Credit Company Cleared",
+                before, after, sessionController.getLoggedUser(),
+                "PatientEncounter", current.getId());
+        JsfUtil.addSuccessMessage("Company removed from the admission");
+    }
+
+    /**
+     * Adds the admission's unlisted company to the credit company list, so it is
+     * recorded properly.
+     */
+    public void addUnlistedAdmissionCompanyToList() {
+        Institution unlisted = getUnlistedAdmissionCompany();
+        if (unlisted == null || !creditCompanyChangeAllowed()) {
+            return;
+        }
+        EncounterCreditCompany ecc = new EncounterCreditCompany();
+        ecc.setInstitution(unlisted);
+        ecc.setPatientEncounter(current);
+        ecc.setCreatedAt(new Date());
+        ecc.setCreater(sessionController.getLoggedUser());
+        ecc.setRetired(false);
+        encounterCreditCompanyFacade.create(ecc);
+        auditService.logEncounterAudit(current, "Credit Company Added",
+                null, creditCompanyAuditMap(ecc),
+                sessionController.getLoggedUser(),
+                "EncounterCreditCompany", ecc.getId());
+        encounterCreditCompanys.add(ecc);
         JsfUtil.addSuccessMessage("Credit company added");
     }
 
@@ -483,6 +591,10 @@ public class BhtEditController implements Serializable, ControllerWithPatient {
             return "";
         }
 
+        String notes = getComment();
+        AdmissionCancellationReason reason = cancellationReason;
+        Staff decidedBy = cancellationDecidedBy;
+
         if (checkPaymentIsMade()) {
             JsfUtil.addErrorMessage("This BHT has one or more active (non-cancelled) bills. "
                     + "Please cancel all bills associated with BHT " + current.getBhtNo()
@@ -490,8 +602,9 @@ public class BhtEditController implements Serializable, ControllerWithPatient {
             return "";
         }
 
-        if (getComment() == null || getComment().trim().equals("")) {
-            JsfUtil.addErrorMessage("A cancellation reason is required. Please enter the reason before proceeding.");
+        String missing = AdmissionCancellationRules.firstMissing(notes, reason, decidedBy);
+        if (missing != null) {
+            JsfUtil.addErrorMessage(missing);
             return "";
         }
 
@@ -520,7 +633,9 @@ public class BhtEditController implements Serializable, ControllerWithPatient {
         current.setRetireComments("BHT Cancel");
         current.setRetiredAt(new Date());
         current.setRetirer(getSessionController().getLoggedUser());
-        current.setComments(comment);
+        current.setComments(notes);
+        current.setCancellationReason(reason);
+        current.setCancellationDecidedBy(decidedBy);
         getEjbFacade().edit(current);
 
         // Give the BHT number back to its series when it is still the last one
@@ -531,14 +646,34 @@ public class BhtEditController implements Serializable, ControllerWithPatient {
         if (returnBhtNumber) {
             boolean institutionBasedBht = configOptionApplicationController
                     .getBooleanValueByKey("Generate Separate BHT Number Series for Each Institution");
-            bhtNumberReturned = billNumberGenerator.returnAdmissionNumber(current.getAdmissionType(),
-                    current.getInstitution(), institutionBasedBht, current.getBhtLong());
+            Integer admissionYear = null;
+            if (current.getCreatedAt() != null) {
+                Calendar createdAt = Calendar.getInstance();
+                createdAt.setTime(current.getCreatedAt());
+                admissionYear = createdAt.get(Calendar.YEAR);
+            }
+            try {
+                bhtNumberReturned = billNumberGenerator.returnAdmissionNumber(current.getAdmissionType(),
+                        current.getInstitution(), institutionBasedBht, current.getBhtLong(), admissionYear);
+            } catch (RuntimeException e) {
+                // The cancellation is already saved. If the counter row lock times out (#26694),
+                // the number is simply not returned; the audit and the messages still follow.
+                Logger.getLogger(BhtEditController.class.getName()).log(Level.WARNING,
+                        "BHT number of cancelled admission " + current.getId() + " was not returned to the sequence", e);
+                bhtNumberReturned = false;
+            }
         }
 
         Map<String, Object> afterCancel = new HashMap<>();
         admissionToAuditMap(afterCancel, current);
         afterCancel.put("retired", current.isRetired());
-        afterCancel.put("cancellationReason", comment);
+        afterCancel.put("cancellationReason", notes);
+        afterCancel.put("cancellationReasonCode", reason.getName());
+        afterCancel.put("cancellationDecidedBy", decidedBy.getPerson() != null
+                ? decidedBy.getPerson().getNameWithTitle() : decidedBy.getId());
+        afterCancel.put("admissionDecidedBy", current.getReferringConsultant() != null
+                && current.getReferringConsultant().getPerson() != null
+                ? current.getReferringConsultant().getPerson().getNameWithTitle() : null);
         afterCancel.put("retiredRoomCount", retiredRoomCount);
         afterCancel.put("reversedAdmissionChargeBills", reversedChargeBills.size());
         afterCancel.put("bhtNumberReturned", bhtNumberReturned);
@@ -598,6 +733,7 @@ public class BhtEditController implements Serializable, ControllerWithPatient {
 
             h.put("qLike", "%" + query.toUpperCase() + "%");
             h.put("q", query.toUpperCase());
+            h.put("qlike", "%" + query.toUpperCase() + "%");
             suggestions = getFacade().findByJpql(sql, h, 20);
         }
         return suggestions;
@@ -682,6 +818,8 @@ public class BhtEditController implements Serializable, ControllerWithPatient {
 
     public void prepereForNew() {
         patientRoom = null;
+        cancellationReason = null;
+        cancellationDecidedBy = null;
         selectedItems = null;
         items = null;
         patientList = null;
@@ -694,6 +832,11 @@ public class BhtEditController implements Serializable, ControllerWithPatient {
 
     @Deprecated
     public void save() {
+        String refusal = InwardPatientGuard.refusalMessage(getPatientFacade(), getCurrent().getPatient());
+        if (refusal != null) {
+            JsfUtil.addErrorMessage(refusal);
+            return;
+        }
         getPatientFacade().edit(getCurrent().getPatient());
         getPersonFacade().edit(getCurrent().getPatient().getPerson());
         getPersonFacade().edit(getCurrent().getGuardian());
@@ -710,6 +853,13 @@ public class BhtEditController implements Serializable, ControllerWithPatient {
     public void saveCurrent() {
         if (getCurrent() == null) {
             JsfUtil.addErrorMessage("No admission record to save");
+            return;
+        }
+
+        // Before any write, and before the automatic claimable marking below: the page's copy
+        // can be older than the database. Keep the final bill and discharge state, and refuse
+        // a payment change after the final bill (#26407).
+        if (getCurrent().getId() != null && !applyLatestAdmissionState(getCurrent(), paymentScheme)) {
             return;
         }
 
@@ -763,6 +913,13 @@ public class BhtEditController implements Serializable, ControllerWithPatient {
         }
         // Apply patient name capitalization based on configuration settings
         //patientController.applyPatientNameCapitalization(getCurrent().getPatient());
+
+        // Before any write: the patient may have been merged after it was selected (#26631).
+        String refusal = InwardPatientGuard.refusalMessage(getPatientFacade(), getCurrent().getPatient());
+        if (refusal != null) {
+            JsfUtil.addErrorMessage(refusal);
+            return;
+        }
 
         // Save Person FIRST (correct order - was backwards before!)
         Person person = getCurrent().getPatient().getPerson();
@@ -819,6 +976,122 @@ public class BhtEditController implements Serializable, ControllerWithPatient {
         savePatientAllergies();
 
         JsfUtil.addSuccessMessage("Detail Updated");
+    }
+
+    /**
+     * Reads the latest state of the admission from the database. Returns false,
+     * after showing an error, when nothing may be saved: the read failed, or the
+     * final bill is saved and a payment field was changed. Otherwise the final
+     * bill and discharge state of the database is copied onto the page's copy, so
+     * that an old copy cannot write it back (#26407).
+     */
+    boolean applyLatestAdmissionState(Admission page, PaymentScheme pageScheme) {
+        return applyLatestAdmissionState(page, pageScheme, null);
+    }
+
+    /**
+     * The credit company buttons write at once, outside saveCurrent(). They read the
+     * latest state first, so an old copy cannot revert the final bill, and they are
+     * refused after the final bill, like any other payment change (#26407).
+     */
+    boolean creditCompanyChangeAllowed() {
+        if (current == null || current.getId() == null) {
+            return true;
+        }
+        return applyLatestAdmissionState(current, paymentScheme, "change the credit companies");
+    }
+
+    /**
+     * As above. When {@code refusedAfterFinalBill} is not null, the action it names is
+     * refused whenever the final bill is saved.
+     */
+    boolean applyLatestAdmissionState(Admission page, PaymentScheme pageScheme, String refusedAfterFinalBill) {
+        Object[] r = null;
+        try {
+            Map<String, Object> params = new HashMap<>();
+            params.put("id", page.getId());
+            List<?> rows = patientEncounterFacade.findLightsByJpqlStrict(
+                    "select pe.paymentFinalized, fb.id, pe.discharged, pe.dateOfDischarge,"
+                    + " pe.timeOfDischarge, pe.printingDischargeTime, pe.grantTotal, pe.discount,"
+                    + " pe.netTotal, pe.creditUsedAmount, pe.paymentMethod, pe.claimable,"
+                    + " cc.id, ps.id, fb.createdAt, p.name, u.name"
+                    + " from PatientEncounter pe left join pe.finalBill fb"
+                    + " left join fb.creater u left join u.webUserPerson p"
+                    + " left join pe.creditCompany cc left join pe.paymentScheme ps"
+                    + " where pe.id = :id", params);
+            if (!rows.isEmpty()) {
+                r = (Object[]) rows.get(0);
+            }
+        } catch (RuntimeException e) {
+            Logger.getLogger(BhtEditController.class.getName()).log(Level.SEVERE, "Admission state lookup failed", e);
+        }
+        if (r == null) {
+            JsfUtil.addErrorMessage("The system could not read the latest state of this admission, so you cannot save it now. Try again.");
+            return false;
+        }
+        boolean finalized = Boolean.TRUE.equals(r[0]);
+        if (finalized && refusedAfterFinalBill != null) {
+            String who = AdmissionStateMessages.preferName((String) r[15], (String) r[16]);
+            JsfUtil.addErrorMessage(AdmissionFinalBillCheck.message(who, (Date) r[14], refusedAfterFinalBill));
+            return false;
+        }
+        if (finalized) {
+            Long dbCompany = (Long) r[12];
+            Long dbScheme = (Long) r[13];
+            Long pageCompany = page.getCreditCompany() != null ? page.getCreditCompany().getId() : null;
+            Long pageSchemeId = pageScheme != null ? pageScheme.getId() : null;
+            // With no stored scheme, setCurrent() fills the patient's membership scheme. That
+            // is not a change by the user, and the stored (empty) scheme is kept.
+            boolean schemeAutoFilled = dbScheme == null && pageSchemeId != null
+                    && java.util.Objects.equals(pageSchemeId, membershipSchemeId(page));
+            boolean changed = r[10] != page.getPaymentMethod()
+                    || Boolean.TRUE.equals(r[11]) != page.isClaimable()
+                    || !java.util.Objects.equals(dbCompany, pageCompany)
+                    || (!schemeAutoFilled && !java.util.Objects.equals(dbScheme, pageSchemeId));
+            if (changed) {
+                String who = AdmissionStateMessages.preferName((String) r[15], (String) r[16]);
+                JsfUtil.addErrorMessage(AdmissionFinalBillCheck.message(who, (Date) r[14], "change the payment details"));
+                return false;
+            }
+            if (schemeAutoFilled) {
+                paymentScheme = null;
+            }
+        }
+        Long dbFinalBillId = (Long) r[1];
+        Long pageFinalBillId = page.getFinalBill() != null ? page.getFinalBill().getId() : null;
+        if (!java.util.Objects.equals(dbFinalBillId, pageFinalBillId)) {
+            Bill b = dbFinalBillId == null ? null : getBillFacade().find(dbFinalBillId);
+            if (dbFinalBillId != null && b == null) {
+                JsfUtil.addErrorMessage("The system could not read the final bill of this admission, so you cannot save it now. Try again.");
+                return false;
+            }
+            page.setFinalBill(b);
+        }
+        page.setPaymentFinalized(finalized);
+        page.setDischarged(Boolean.TRUE.equals(r[2]));
+        page.setDateOfDischarge((Date) r[3]);
+        page.setTimeOfDischarge((Date) r[4]);
+        page.setPrintingDischargeTime((Date) r[5]);
+        page.setGrantTotal(num(r[6]));
+        page.setDiscount(num(r[7]));
+        page.setNetTotal(num(r[8]));
+        page.setCreditUsedAmount(num(r[9]));
+        return true;
+    }
+
+    /** The id of the payment scheme that setCurrent() fills from the patient's membership, or null. */
+    private static Long membershipSchemeId(Admission page) {
+        if (page.getPatient() == null || page.getPatient().getPerson() == null
+                || page.getPatient().getPerson().getMembershipScheme() == null
+                || page.getPatient().getPerson().getMembershipScheme().getPaymentScheme() == null) {
+            return null;
+        }
+        return page.getPatient().getPerson().getMembershipScheme().getPaymentScheme().getId();
+    }
+
+    /** A NULL column in an old row reads as 0. */
+    private static double num(Object o) {
+        return o instanceof Number ? ((Number) o).doubleValue() : 0.0;
     }
 
     public void updateFirstPatientRoomAdmissionTime() {
@@ -905,6 +1178,8 @@ public class BhtEditController implements Serializable, ControllerWithPatient {
             return "";
         }
         comment = null;
+        cancellationReason = null;
+        cancellationDecidedBy = null;
         createPatientRoom();
         return "/inward/inward_cancel_admission?faces-redirect=true";
     }
@@ -914,6 +1189,8 @@ public class BhtEditController implements Serializable, ControllerWithPatient {
             JsfUtil.addErrorMessage("No Admission Selected");
             return "";
         }
+        // Drop an entry started for another admission, so it can't be saved to that patient.
+        currentPatientAllergy = null;
         fillCurrentPatientAllergies(current.getPatient());
         return "/inward/inward_manage_allergies?faces-redirect=true";
     }
@@ -967,6 +1244,22 @@ public class BhtEditController implements Serializable, ControllerWithPatient {
 
     public void setComment(String comment) {
         this.comment = comment;
+    }
+
+    public AdmissionCancellationReason getCancellationReason() {
+        return cancellationReason;
+    }
+
+    public void setCancellationReason(AdmissionCancellationReason cancellationReason) {
+        this.cancellationReason = cancellationReason;
+    }
+
+    public Staff getCancellationDecidedBy() {
+        return cancellationDecidedBy;
+    }
+
+    public void setCancellationDecidedBy(Staff cancellationDecidedBy) {
+        this.cancellationDecidedBy = cancellationDecidedBy;
     }
 
     public boolean isAdmissionEditFormReady() {
@@ -1148,6 +1441,43 @@ public class BhtEditController implements Serializable, ControllerWithPatient {
             fillCurrentPatientAllergies(pt);
         }
         return patientAllergies;
+    }
+
+    /**
+     * Allergies of the given patient. Used by the Inpatient Dashboard, which shows
+     * admissionController's admission: {@link #getPatientAllergies()} prefers this
+     * bean's own admission, which still holds the last one opened in Edit BHT or
+     * Manage Allergies, so it could show another patient's allergies.
+     */
+    public List<ClinicalFindingValue> patientAllergiesOf(Patient pt) {
+        if (pt == null || pt.getId() == null) {
+            return new ArrayList<>();
+        }
+        // Own list, not patientAllergies: Manage Allergies (maybe in another tab, for
+        // another patient) edits that one. Cached for this request only, so a save on
+        // any page shows on the next load and two requests never share the list.
+        FacesContext fc = FacesContext.getCurrentInstance();
+        String cacheKey = "bhtEditController.dashboardAllergies." + pt.getId();
+        if (fc != null) {
+            @SuppressWarnings("unchecked")
+            List<ClinicalFindingValue> cached = (List<ClinicalFindingValue>) fc.getAttributes().get(cacheKey);
+            if (cached != null) {
+                return cached;
+            }
+        }
+        Map<String, Object> params = new HashMap<>();
+        params.put("pt", pt);
+        params.put("types", ClinicalFindingValueType.patientAllergyTypes());
+        List<ClinicalFindingValue> loaded = clinicalFindingValueFacade.findByJpql(
+                "SELECT c FROM ClinicalFindingValue c WHERE c.retired = false AND c.patient = :pt AND c.clinicalFindingValueType in :types",
+                params);
+        if (loaded == null) {
+            loaded = new ArrayList<>();
+        }
+        if (fc != null) {
+            fc.getAttributes().put(cacheKey, loaded);
+        }
+        return loaded;
     }
 
     public void setPatientAllergies(List<ClinicalFindingValue> patientAllergies) {

@@ -125,6 +125,37 @@ public class PharmacyTransferRequestListDTO implements Serializable {
         this.fullyIssued = fullyIssued;
     }
 
+    /**
+     * Constructor for the Issue for Requests list, which now shows cancelled
+     * requests as well (#18282): the completed/fullyIssued flags plus the
+     * request's cancelled flag and its cancellation time and canceller.
+     */
+    public PharmacyTransferRequestListDTO(Long billId, String deptId, Date createdAt,
+            String fromDepartmentName, String creatorName, Boolean completed, Boolean fullyIssued,
+            Boolean cancelled, Date cancelledAt, String cancellerName) {
+        this(billId, deptId, createdAt, fromDepartmentName, creatorName, completed, fullyIssued);
+        this.cancelled = cancelled != null && cancelled;
+        this.cancelledAt = cancelledAt;
+        this.cancellerName = cancellerName;
+    }
+
+    /**
+     * Constructor for the Issue for Requests list when the request has a paired
+     * bill (#26726): the row is cancelled if either the request or its paired
+     * bill is cancelled, and the request's own cancellation time wins over the
+     * paired bill's. The values are combined here because CASE and COALESCE in
+     * a JPQL constructor argument do not return the parameter types (a COALESCE
+     * of two timestamps returns LocalDateTime, not Date).
+     */
+    public PharmacyTransferRequestListDTO(Long billId, String deptId, Date createdAt,
+            String fromDepartmentName, String creatorName, Boolean completed, Boolean fullyIssued,
+            Boolean cancelled, Boolean referenceCancelled, Date cancelledAt, Date referenceCancelledAt,
+            String cancellerName) {
+        this(billId, deptId, createdAt, fromDepartmentName, creatorName, completed, fullyIssued,
+                Boolean.TRUE.equals(cancelled) || Boolean.TRUE.equals(referenceCancelled),
+                cancelledAt != null ? cancelledAt : referenceCancelledAt, cancellerName);
+    }
+
     // Basic constructor without cancellation details
     public PharmacyTransferRequestListDTO(Long billId, Object deptId, Date createdAt,
             Object fromDepartmentName, Object creatorName) {

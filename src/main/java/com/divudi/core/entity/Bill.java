@@ -129,6 +129,9 @@ public class Bill implements Serializable, RetirableEntity {
      *
      * Print-only. It is never summed and must not be treated as evidence that money was
      * received - persisted Payment rows remain the single source of truth for that.
+     *
+     * On a "Record Shift End Cash" bill it holds the figures of the shift handover
+     * receipt instead, see {@code ShiftHandoverReceipt} (#26827).
      */
     @Lob
     private String paymentBreakdown;
@@ -212,6 +215,8 @@ public class Bill implements Serializable, RetirableEntity {
     private double settledAmountByPatient;
     private double settledAmountBySponsor;
     private double refundAmount;
+    /** Sum of the approved write-offs of this credit bill (#25847). Null until the first one. Recomputed, never incremented. */
+    private Double writtenOffAmount;
     private double balance;
     /**
      * WARNING: This field is DEPRECATED for pharmacy billing - use 'margin' instead.
@@ -554,6 +559,8 @@ public class Bill implements Serializable, RetirableEntity {
 
     @Enumerated(EnumType.STRING)
     private CollectingCentreBillingType ccBillingType;
+    
+    private boolean needSpecialAttention;
 
     public Bill() {
         if (status == null) {
@@ -569,6 +576,14 @@ public class Bill implements Serializable, RetirableEntity {
         billTime = new Date();
         createdAt = new Date();
         priority = Priority.NORMAL;
+    }
+
+    /**
+     * The online booking to print on a receipt, also for a cancel bill and a rescheduled
+     * booking (#27090). Null for a booking that staff made. Not stored.
+     */
+    public OnlineBooking getOnlineBookingForPrint() {
+        return BillSession.onlineBookingForPrint(this);
     }
 
     public OnlineBooking getOnlineBooking() {
@@ -1941,6 +1956,41 @@ public class Bill implements Serializable, RetirableEntity {
         this.comments = comments;
     }
 
+    private static final String DATA_CORRECTION_MARKER = "[Bill Data Correction]";
+
+    /**
+     * The patient-facing part of {@link #comments}: the text before the first
+     * "[Bill Data Correction]" audit marker, trimmed. Not a column; derived
+     * from comments, so no migration is needed.
+     */
+    public String getDiscountCommentText() {
+        if (comments == null) {
+            return null;
+        }
+        int idx = comments.indexOf(DATA_CORRECTION_MARKER);
+        return (idx < 0 ? comments : comments.substring(0, idx)).trim();
+    }
+
+    /**
+     * Replaces only the leading patient-facing part of {@link #comments} and
+     * keeps any "[Bill Data Correction]" block after it unchanged.
+     */
+    public void setDiscountCommentText(String text) {
+        String lead = text == null ? "" : text.trim();
+        String audit = null;
+        if (comments != null) {
+            int idx = comments.indexOf(DATA_CORRECTION_MARKER);
+            if (idx >= 0) {
+                audit = comments.substring(idx);
+            }
+        }
+        if (audit == null) {
+            comments = lead.isEmpty() ? null : lead;
+        } else {
+            comments = lead.isEmpty() ? audit : lead + "\n\n" + audit;
+        }
+    }
+
     public String getPaymentMemo() {
         return paymentMemo;
     }
@@ -2233,7 +2283,10 @@ public class Bill implements Serializable, RetirableEntity {
         List<Bill> bills = new ArrayList<>();
         for (Bill b : returnCashBills) {
             // Skip duplicates (issue #24483).
-            if (b instanceof RefundBill
+            // The items-only refund payment is saved as a plain Bill, not a RefundBill (#26183).
+            boolean refundPaymentBill = b instanceof RefundBill
+                    || b.getBillTypeAtomic() == BillTypeAtomic.PHARMACY_RETAIL_SALE_RETURN_ITEM_PAYMENTS;
+            if (refundPaymentBill
                     && b.getBillType() == BillType.PharmacySale
                     && b.getBilledBill() == null
                     && !bills.contains(b)) {
@@ -2664,6 +2717,14 @@ public class Bill implements Serializable, RetirableEntity {
 
     public double getRefundAmount() {
         return refundAmount;
+    }
+
+    public Double getWrittenOffAmount() {
+        return writtenOffAmount == null ? 0.0 : writtenOffAmount;
+    }
+
+    public void setWrittenOffAmount(Double writtenOffAmount) {
+        this.writtenOffAmount = writtenOffAmount;
     }
 
     public void setRefundAmount(double refundAmount) {
@@ -3322,6 +3383,14 @@ public class Bill implements Serializable, RetirableEntity {
 
     public void setCcBillingType(CollectingCentreBillingType ccBillingType) {
         this.ccBillingType = ccBillingType;
+    }
+
+    public boolean isNeedSpecialAttention() {
+        return needSpecialAttention;
+    }
+
+    public void setNeedSpecialAttention(boolean needSpecialAttention) {
+        this.needSpecialAttention = needSpecialAttention;
     }
 
 }

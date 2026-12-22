@@ -1969,7 +1969,12 @@ public class FinancialTransactionController implements Serializable {
 
         // Fetch and process shift handover component bills
         List<Bill> shiftHandoverCompletionBills = billSearch.fetchReferredBills(BillTypeAtomic.FUND_SHIFT_COMPONANT_HANDOVER_CREATE, selectedBill);
-        if (shiftHandoverCompletionBills == null || shiftHandoverCompletionBills.isEmpty()) {
+        // A float-only handover has no component bills; its value is carried by the
+        // denomination bill and is shown through the synthetic float rows below (#22116).
+        if (shiftHandoverCompletionBills == null) {
+            shiftHandoverCompletionBills = new ArrayList<>();
+        }
+        if (shiftHandoverCompletionBills.isEmpty() && (dts == null || dts.isEmpty())) {
             JsfUtil.addErrorMessage("No component bills found.");
             return null;
         }
@@ -2016,6 +2021,11 @@ public class FinancialTransactionController implements Serializable {
             bundle.setDenominatorValue(physicalCash);
             double rebuiltCash = bundle.getCashValue();
             double floatNet = physicalCash - rebuiltCash;
+            // Float-only handover where the cashier floated everything out and counted
+            // zero: there is no cash to rebuild from, so the float is the create bill net.
+            if (shiftHandoverCompletionBills.isEmpty() && Math.abs(physicalCash) < 0.001) {
+                floatNet = selectedBill.getNetTotal();
+            }
             if (floatNet > 0.001) {
                 bundle.setCashFloatInTotal(floatNet);
             } else if (floatNet < -0.001) {
@@ -2102,7 +2112,12 @@ public class FinancialTransactionController implements Serializable {
 
         // Fetch and process shift handover component bills
         List<Bill> shiftHandoverCompletionBills = billSearch.fetchReferredBills(BillTypeAtomic.FUND_SHIFT_COMPONANT_HANDOVER_CREATE, selectedBill);
-        if (shiftHandoverCompletionBills == null || shiftHandoverCompletionBills.isEmpty()) {
+        // A float-only handover has no component bills; its value is carried by the
+        // denomination bill and is shown through the synthetic float rows below (#22116).
+        if (shiftHandoverCompletionBills == null) {
+            shiftHandoverCompletionBills = new ArrayList<>();
+        }
+        if (shiftHandoverCompletionBills.isEmpty() && (dts == null || dts.isEmpty())) {
             JsfUtil.addErrorMessage("No component bills found.");
             return null;
         }
@@ -2150,6 +2165,10 @@ public class FinancialTransactionController implements Serializable {
             bundle.setDenominatorValue(physicalCash);
             double rebuiltCash = bundle.getCashValue();
             double floatNet = physicalCash - rebuiltCash;
+            // Same zero-count float-only rule as navigateToReceiveNewHandoverBill().
+            if (shiftHandoverCompletionBills.isEmpty() && Math.abs(physicalCash) < 0.001) {
+                floatNet = selectedBill.getNetTotal();
+            }
             if (floatNet > 0.001) {
                 bundle.setCashFloatInTotal(floatNet);
             } else if (floatNet < -0.001) {
@@ -4271,6 +4290,13 @@ public class FinancialTransactionController implements Serializable {
             bundle.setDenominationTransactions(bundle.createLumpSumCashHandoverTransaction());
         }
         bundle.setPaymentMethodHandoverTransactions(bundle.createPaymentMethodHandoverTransactions());
+
+        ShiftHandoverReceipt handoverReceipt = ShiftHandoverReceipt.fromBundle(bundle, startBill);
+        Drawer drawer = sessionController.getLoggedUserDrawer();
+        if (drawer != null) {
+            handoverReceipt.setDrawerName(drawer.getName());
+        }
+        bundle.setShiftHandoverReceipt(handoverReceipt);
 
         return "/cashier/shift_end_cash_in_hand?faces-redirect=true";
     }
@@ -6885,12 +6911,22 @@ public class FinancialTransactionController implements Serializable {
         bundle.setStartBill(cashInHandBillToView.getReferenceBill());
         List<DenominationTransaction> denominationTransactionsInCashHandover = billService.fetchDenominationTransactionFromBill(cashInHandBillToView);
         bundle.setDenominationTransactions(denominationTransactionsInCashHandover);
+        bundle.setShiftHandoverReceipt(ShiftHandoverReceipt.fromJson(cashInHandBillToView.getPaymentBreakdown()));
         return "shift_end_cash_in_hand_print?faces-redirect=true";
     }
 
     public String settleRecordingShiftEndCashInHand() {
         if (bundle == null) {
             JsfUtil.addErrorMessage("Error - Null Bundle");
+            return null;
+        }
+        // Pressing Enter submits without the blur event, so work the denomination
+        // values out again from the submitted counts. This also refreshes the
+        // receipt's actual cash, which stays null when no cash was typed.
+        bundle.calculateTotalHandoverByDenominationQuantities();
+        ShiftHandoverReceipt handoverReceipt = bundle.getShiftHandoverReceipt();
+        if (handoverReceipt != null && handoverReceipt.isCarriedForwardMoreThanCashInHand()) {
+            JsfUtil.addErrorMessage("Cash Left for Next Cashier cannot be more than the cash in hand.");
             return null;
         }
 
@@ -6928,6 +6964,11 @@ public class FinancialTransactionController implements Serializable {
 
         currentBill.setFromWebUser(sessionController.getLoggedUser());
         currentBill.setToWebUser(user);
+
+        if (handoverReceipt != null) {
+            handoverReceipt.setOtherMethodsFrom(bundle.getPaymentMethodHandoverTransactions());
+            currentBill.setPaymentBreakdown(handoverReceipt.toJson());
+        }
 
         billController.save(currentBill);
 
@@ -7273,6 +7314,9 @@ public class FinancialTransactionController implements Serializable {
      * validation fails
      */
     public String cancelFundTransferBill() {
+        if (com.divudi.core.util.CancellationBillCheck.refuse(fundTransferBillToCancel)) {
+            return "";
+        }
         // Re-validate before executing
         if (fundTransferBillToCancel == null) {
             JsfUtil.addErrorMessage("No bill selected for cancellation");
@@ -9169,6 +9213,9 @@ public class FinancialTransactionController implements Serializable {
     }
 
     public String cancelShiftShortageBill() {
+        if (com.divudi.core.util.CancellationBillCheck.refuse(selectedBill)) {
+            return "";
+        }
         if (shortageCancellationSubmitting) {
             return "";
         }
@@ -11489,5 +11536,13 @@ public class FinancialTransactionController implements Serializable {
         pageMetadataRegistry.registerPage(shiftEndPrintMetadata);
     }
     // </editor-fold>
+
+    public boolean isSelectedBillACancellationBill() {
+        return com.divudi.core.util.CancellationBillCheck.isCancellationBill(selectedBill);
+    }
+
+    public boolean isFundTransferBillToCancelACancellationBill() {
+        return com.divudi.core.util.CancellationBillCheck.isCancellationBill(fundTransferBillToCancel);
+    }
 
 }

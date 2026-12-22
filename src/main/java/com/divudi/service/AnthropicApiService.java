@@ -484,6 +484,50 @@ public class AnthropicApiService implements Serializable {
                         .add("required", Json.createArrayBuilder().add("method")))
                 .build();
 
+        JsonObject maintenanceWindowTool = Json.createObjectBuilder()
+                .add("name", "manage_maintenance_windows")
+                .add("description",
+                        "List, schedule, or cancel maintenance windows that show a banner to users. "
+                        + "GET lists active and upcoming windows. POST creates one (the API key owner must hold the "
+                        + "Manage Maintenance Windows privilege). DELETE cancels one by id. "
+                        + "Always confirm title, message, start and end times with the user before POST or DELETE.")
+                .add("input_schema", Json.createObjectBuilder()
+                        .add("type", "object")
+                        .add("properties", Json.createObjectBuilder()
+                                .add("method", Json.createObjectBuilder()
+                                        .add("type", "string")
+                                        .add("enum", Json.createArrayBuilder().add("GET").add("POST").add("DELETE"))
+                                        .add("description", "GET=list, POST=create, DELETE=cancel"))
+                                .add("id", Json.createObjectBuilder()
+                                        .add("type", "string")
+                                        .add("description", "Window id. Required for DELETE."))
+                                .add("title", Json.createObjectBuilder()
+                                        .add("type", "string")
+                                        .add("description", "Short title (optional)."))
+                                .add("message", Json.createObjectBuilder()
+                                        .add("type", "string")
+                                        .add("description", "Message shown in the banner. Required for POST."))
+                                .add("startAt", Json.createObjectBuilder()
+                                        .add("type", "string")
+                                        .add("description", "Maintenance start, yyyy-MM-dd HH:mm:ss. Required for POST."))
+                                .add("endAt", Json.createObjectBuilder()
+                                        .add("type", "string")
+                                        .add("description", "Maintenance end, yyyy-MM-dd HH:mm:ss. Required for POST."))
+                                .add("showFromAt", Json.createObjectBuilder()
+                                        .add("type", "string")
+                                        .add("description", "Banner start, yyyy-MM-dd HH:mm:ss. Defaults to 24 hours before startAt."))
+                                .add("institutionIds", Json.createObjectBuilder()
+                                        .add("type", "string")
+                                        .add("description", "Comma-separated institution ids. Empty means all."))
+                                .add("departmentIds", Json.createObjectBuilder()
+                                        .add("type", "string")
+                                        .add("description", "Comma-separated department ids. Empty means all."))
+                                .add("reference", Json.createObjectBuilder()
+                                        .add("type", "string")
+                                        .add("description", "Optional reference such as a PR number or note.")))
+                        .add("required", Json.createArrayBuilder().add("method")))
+                .build();
+
         JsonObject itemRequestTool = Json.createObjectBuilder()
                 .add("name", "manage_item_requests")
                 .add("description",
@@ -2250,6 +2294,35 @@ public class AnthropicApiService implements Serializable {
                         .add("required", Json.createArrayBuilder().add("method")))
                 .build();
 
+        JsonObject manageLoyaltyRatesTool = Json.createObjectBuilder()
+                .add("name", "manage_loyalty_rates")
+                .add("description",
+                        "Read or set loyalty point earning rates. method: LIST | LIST_SCHEMES | SET.\n\n"
+                        + "LIST: active rates (percent of the bill value) for each membership scheme and bill type. "
+                        + "Optional filter: membershipSchemeId.\n"
+                        + "LIST_SCHEMES: membership scheme ids and names.\n"
+                        + "SET: set one rate; required: membershipSchemeId, billTypeAtomic (only OPD_BILL_WITH_PAYMENT), "
+                        + "ratePercent (0 to 100, at most 3 decimals; 0 removes the rate). "
+                        + "The user's API key must be of type Finance, and SET needs the privilege LoyaltyRatesManage. "
+                        + "Always confirm with the user before SET.")
+                .add("input_schema", Json.createObjectBuilder()
+                        .add("type", "object")
+                        .add("properties", Json.createObjectBuilder()
+                                .add("method", Json.createObjectBuilder()
+                                        .add("type", "string")
+                                        .add("enum", Json.createArrayBuilder().add("LIST").add("LIST_SCHEMES").add("SET")))
+                                .add("membershipSchemeId", Json.createObjectBuilder()
+                                        .add("type", "string")
+                                        .add("description", "Membership scheme id: required for SET, optional filter for LIST"))
+                                .add("billTypeAtomic", Json.createObjectBuilder()
+                                        .add("type", "string")
+                                        .add("description", "Bill type (SET), e.g. OPD_BILL_WITH_PAYMENT"))
+                                .add("ratePercent", Json.createObjectBuilder()
+                                        .add("type", "string")
+                                        .add("description", "Percent of the bill value earned as points (SET), e.g. '0.5'")))
+                        .add("required", Json.createArrayBuilder().add("method")))
+                .build();
+
         JsonObject managePaymentSchemesTool = Json.createObjectBuilder()
                 .add("name", "manage_payment_schemes")
                 .add("description",
@@ -2262,7 +2335,8 @@ public class AnthropicApiService implements Serializable {
                         + "Supply only the fields to change (name, printingName, validForInpatientBills, "
                         + "validForPharmacy, validForBilledBills, validForChanneling, staffMemberRequired, "
                         + "membershipRequired, staffRequired, staffOrFamilyRequired, memberRequired, "
-                        + "memberOrFamilyRequired, seniorCitizenRequired, pregnantMotherRequired, orderNo). "
+                        + "memberOrFamilyRequired, seniorCitizenRequired, pregnantMotherRequired, orderNo, minimumBillValue). "
+                        + "minimumBillValue is the minimum bill gross total to qualify for the scheme discount (0 or empty = no minimum; below 0 is refused). "
                         + "Always confirm with the user before UPDATE.")
                 .add("input_schema", Json.createObjectBuilder()
                         .add("type", "object")
@@ -2323,7 +2397,10 @@ public class AnthropicApiService implements Serializable {
                                         .add("description", "true or false (UPDATE)"))
                                 .add("orderNo", Json.createObjectBuilder()
                                         .add("type", "string")
-                                        .add("description", "Integer sort order (UPDATE)")))
+                                        .add("description", "Integer sort order (UPDATE)"))
+                                .add("minimumBillValue", Json.createObjectBuilder()
+                                        .add("type", "string")
+                                        .add("description", "Minimum bill gross total to qualify for the scheme discount; 0 = no minimum (UPDATE)")))
                         .add("required", Json.createArrayBuilder().add("method")))
                 .build();
 
@@ -2398,6 +2475,7 @@ public class AnthropicApiService implements Serializable {
                 .add(admissionNumberTool)
                 .add(admissionSearchTool)
                 .add(clinicalMetadataTool)
+                .add(maintenanceWindowTool)
                 .add(itemRequestTool)
                 .add(collectingCentreFeesTool)
                 .add(inwardDiscountMatrixTool)
@@ -2428,6 +2506,7 @@ public class AnthropicApiService implements Serializable {
                 .add(manageItemSuppliersTool)
                 .add(managePharmacyDiscountsTool)
                 .add(managePaymentSchemesTool)
+                .add(manageLoyaltyRatesTool)
                 .add(manageChannelBookingTool)
                 .add(manageInpatientTemplates)
                 .add(manageTimedItemsTool)
@@ -2501,6 +2580,58 @@ public class AnthropicApiService implements Serializable {
                     String size   = toolInput.containsKey("size")  ? toolInput.getString("size", "20") : "20";
                     return callClinicalMetadataApi(method, type, id, name, code, desc, query, page, size,
                             hmisBaseUrl, hmisApiKey);
+                }
+                case "manage_maintenance_windows": {
+                    String method = toolInput.getString("method", "GET");
+                    String id = toolInput.containsKey("id") ? toolInput.getString("id", "") : "";
+                    javax.json.JsonObjectBuilder body = Json.createObjectBuilder();
+                    for (String key : new String[]{"title", "message", "startAt", "endAt", "showFromAt", "reference"}) {
+                        if (toolInput.containsKey(key) && !toolInput.getString(key, "").isEmpty()) {
+                            body.add(key, toolInput.getString(key, ""));
+                        }
+                    }
+                    for (String key : new String[]{"institutionIds", "departmentIds"}) {
+                        if (!toolInput.containsKey(key) || toolInput.isNull(key)) {
+                            continue;
+                        }
+                        // Strict parse: a value that is not understood must never be dropped,
+                        // because an empty audience means every user.
+                        javax.json.JsonValue raw = toolInput.get(key);
+                        java.util.List<String> parts = new java.util.ArrayList<>();
+                        if (raw.getValueType() == javax.json.JsonValue.ValueType.STRING) {
+                            String s = ((javax.json.JsonString) raw).getString().trim();
+                            if (!s.isEmpty()) {
+                                parts.addAll(java.util.Arrays.asList(s.split(",", -1)));
+                            }
+                        } else if (raw.getValueType() == javax.json.JsonValue.ValueType.NUMBER) {
+                            parts.add(raw.toString());
+                        } else if (raw.getValueType() == javax.json.JsonValue.ValueType.ARRAY) {
+                            for (javax.json.JsonValue v : (javax.json.JsonArray) raw) {
+                                if (v.getValueType() == javax.json.JsonValue.ValueType.STRING) {
+                                    parts.add(((javax.json.JsonString) v).getString());
+                                } else if (v.getValueType() == javax.json.JsonValue.ValueType.NUMBER) {
+                                    parts.add(v.toString());
+                                } else {
+                                    return "Error: " + key + " must be numeric ids.";
+                                }
+                            }
+                        } else {
+                            return "Error: " + key + " must be comma-separated numeric ids.";
+                        }
+                        if (parts.isEmpty()) {
+                            continue;
+                        }
+                        javax.json.JsonArrayBuilder ids = Json.createArrayBuilder();
+                        for (String part : parts) {
+                            try {
+                                ids.add(Long.parseLong(part.trim()));
+                            } catch (NumberFormatException nfe) {
+                                return "Error: " + key + " must be comma-separated numeric ids.";
+                            }
+                        }
+                        body.add(key, ids);
+                    }
+                    return callMaintenanceWindowApi(method, id, body.build().toString(), hmisBaseUrl, hmisApiKey);
                 }
                 case "manage_item_requests": {
                     String method             = toolInput.getString("method", "GET");
@@ -2861,6 +2992,9 @@ public class AnthropicApiService implements Serializable {
                 case "manage_payment_schemes": {
                     return callPaymentSchemeApi(toolInput, hmisBaseUrl, hmisApiKey);
                 }
+                case "manage_loyalty_rates": {
+                    return callLoyaltyRatesApi(toolInput, hmisBaseUrl, hmisApiKey);
+                }
                 case "manage_channel_booking": {
                     return callChannelBookingApi(toolInput, hmisBaseUrl, hmisApiKey);
                 }
@@ -3093,7 +3227,7 @@ public class AnthropicApiService implements Serializable {
             sb.append(":\n\n");
 
             for (ConfigOption opt : options.subList(0, displayed)) {
-                String value = maskSensitiveValue(opt.getOptionKey(), opt.getOptionValue());
+                String value = com.divudi.bean.common.ConfigOptionController.maskForApi(opt);
                 if (value != null && value.length() > maxValueChars) {
                     value = value.substring(0, maxValueChars) + "... (truncated)";
                 }
@@ -3160,7 +3294,7 @@ public class AnthropicApiService implements Serializable {
             if (option == null) {
                 return "Config option not found: " + key;
             }
-            String value = maskSensitiveValue(option.getOptionKey(), option.getOptionValue());
+            String value = com.divudi.bean.common.ConfigOptionController.maskForApi(option);
             if (value != null && value.length() > 500) {
                 value = value.substring(0, 500) + "... (truncated)";
             }
@@ -3245,10 +3379,7 @@ public class AnthropicApiService implements Serializable {
         if (key == null || value == null || value.isEmpty()) {
             return value;
         }
-        String lk = key.toLowerCase();
-        if (lk.contains("password") || lk.contains("secret")
-                || lk.contains("api key") || lk.contains("token")
-                || lk.contains("apikey") || lk.contains("private")) {
+        if (com.divudi.bean.common.ConfigOptionController.isSecretKey(key)) {
             return "***masked***";
         }
         return value;
@@ -3463,6 +3594,49 @@ public class AnthropicApiService implements Serializable {
             return "Clinical metadata API call interrupted.";
         } catch (Exception e) {
             return "Clinical metadata API error: " + e.getMessage();
+        }
+    }
+
+    private String callMaintenanceWindowApi(String method, String id, String requestBody,
+            String hmisBaseUrl, String hmisApiKey) {
+        if (hmisBaseUrl == null || hmisBaseUrl.trim().isEmpty()) {
+            return "Error: HMIS base URL is not configured. Cannot call maintenance windows API.";
+        }
+        if (hmisApiKey == null || hmisApiKey.trim().isEmpty()) {
+            return "Error: No active HMIS API key found for the current user.";
+        }
+        try {
+            HttpClient client = HttpClient.newBuilder()
+                    .connectTimeout(Duration.ofSeconds(10))
+                    .build();
+            String base = hmisBaseUrl.trim().replaceAll("/+$", "") + "/api/maintenance_windows";
+            HttpRequest.Builder reqBuilder = HttpRequest.newBuilder()
+                    .timeout(Duration.ofSeconds(15))
+                    .header("Finance", hmisApiKey)
+                    .header("Content-Type", "application/json");
+            switch (method.toUpperCase()) {
+                case "GET":
+                    reqBuilder.uri(URI.create(base)).GET();
+                    break;
+                case "POST":
+                    reqBuilder.uri(URI.create(base)).POST(HttpRequest.BodyPublishers.ofString(requestBody));
+                    break;
+                case "DELETE":
+                    if (id == null || id.trim().isEmpty()) {
+                        return "Error: id is required for DELETE.";
+                    }
+                    reqBuilder.uri(URI.create(base + "/" + URLEncoder.encode(id.trim(), StandardCharsets.UTF_8))).DELETE();
+                    break;
+                default:
+                    return "Error: Unknown method: " + method;
+            }
+            HttpResponse<String> response = client.send(reqBuilder.build(), HttpResponse.BodyHandlers.ofString());
+            return "HTTP " + response.statusCode() + "\n" + response.body();
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            return "Maintenance windows API call interrupted.";
+        } catch (Exception e) {
+            return "Maintenance windows API error: " + e.getMessage();
         }
     }
 
@@ -6263,6 +6437,7 @@ public class AnthropicApiService implements Serializable {
                     addBoolean(b, "seniorCitizenRequired", jsonString(input, "seniorCitizenRequired"));
                     addBoolean(b, "pregnantMotherRequired", jsonString(input, "pregnantMotherRequired"));
                     addLong(b, "orderNo", jsonString(input, "orderNo"));
+                    addDouble(b, "minimumBillValue", minimumBillValueText(input));
                     body = b.build().toString();
                     break;
                 }
@@ -6273,6 +6448,63 @@ public class AnthropicApiService implements Serializable {
         } catch (Exception e) {
             return "Payment scheme API error: " + e.getMessage();
         }
+    }
+
+    private String callLoyaltyRatesApi(JsonObject input, String hmisBaseUrl, String hmisApiKey) {
+        if (hmisBaseUrl == null || hmisBaseUrl.trim().isEmpty()) {
+            return "Error: HMIS base URL is not configured.";
+        }
+        if (hmisApiKey == null || hmisApiKey.trim().isEmpty()) {
+            return "Error: HMIS API key is not configured.";
+        }
+        String method = input.getString("method", "LIST").toUpperCase(java.util.Locale.ROOT);
+        String base = hmisBaseUrl.replaceAll("/$", "") + "/api/loyalty-rates";
+        try {
+            switch (method) {
+                case "LIST":
+                    return callHmisApi(base + "?" + queryParam("membershipSchemeId", numberText(input, "membershipSchemeId")),
+                            "GET", null, hmisApiKey);
+                case "LIST_SCHEMES":
+                    return callHmisApi(base + "/membership-schemes", "GET", null, hmisApiKey);
+                case "SET": {
+                    javax.json.JsonObjectBuilder b = Json.createObjectBuilder();
+                    addLong(b, "membershipSchemeId", requireText(numberText(input, "membershipSchemeId"), "membershipSchemeId"));
+                    addString(b, "billTypeAtomic", requireText(jsonString(input, "billTypeAtomic"), "billTypeAtomic"));
+                    // A rate of 0 removes the rate, so a missing value must never become 0.
+                    b.add("ratePercent", exactRatePercent(input));
+                    return callHmisApi(base, "POST", b.build().toString(), hmisApiKey);
+                }
+                default:
+                    return "Unknown method: " + method + ". Use LIST, LIST_SCHEMES or SET.";
+            }
+        } catch (Exception e) {
+            return "Loyalty rates API error: " + e.getMessage();
+        }
+    }
+
+    /**
+     * The rate exactly as given. A conversion to double can turn a tiny value
+     * into 0, and 0 removes the rate.
+     */
+    static java.math.BigDecimal exactRatePercent(JsonObject input) {
+        String text = numberText(input, "ratePercent");
+        if (text.isEmpty()) {
+            throw new IllegalArgumentException("ratePercent is required");
+        }
+        try {
+            return new java.math.BigDecimal(text);
+        } catch (NumberFormatException e) {
+            throw new IllegalArgumentException("ratePercent must be numeric");
+        }
+    }
+
+    /** The text of a field that may arrive as a string or a number; empty when absent. */
+    private static String numberText(JsonObject input, String key) {
+        javax.json.JsonValue raw = input.get(key);
+        if (raw instanceof javax.json.JsonString) {
+            return ((javax.json.JsonString) raw).getString().trim();
+        }
+        return raw instanceof javax.json.JsonNumber ? raw.toString() : "";
     }
 
     private String pharmacyItemBody(JsonObject input, boolean create) {
@@ -6321,6 +6553,22 @@ public class AnthropicApiService implements Serializable {
 
     private String jsonString(JsonObject input, String key) {
         return input.containsKey(key) && !input.isNull(key) ? input.getString(key, "").trim() : "";
+    }
+
+    // Absent field: null, so the field is not sent. Present but empty: "0", which means no minimum.
+    static String minimumBillValueText(JsonObject input) {
+        if (!input.containsKey("minimumBillValue") || input.isNull("minimumBillValue")) {
+            return null;
+        }
+        javax.json.JsonValue raw = input.get("minimumBillValue");
+        if (raw.getValueType() == javax.json.JsonValue.ValueType.STRING) {
+            String value = ((javax.json.JsonString) raw).getString().trim();
+            return value.isEmpty() ? "0" : value;
+        }
+        if (raw.getValueType() == javax.json.JsonValue.ValueType.NUMBER) {
+            return raw.toString();
+        }
+        return null;
     }
 
     private String defaultString(String value, String defaultValue) {
@@ -6941,6 +7189,9 @@ public class AnthropicApiService implements Serializable {
           .append("race, religion, blood_group, civil_status, employment, relationship). ")
           .append("Use this when the user wants to add or manage clinical master data without navigating the UI. ")
           .append("Always confirm with the user before creating or deleting entries.\n\n");
+        sb.append("### manage_maintenance_windows\n");
+        sb.append("List, schedule, or cancel maintenance windows that show a banner to users. ")
+          .append("Always confirm title, message and times with the user before creating or cancelling.\n\n");
         sb.append("### manage_collecting_centre_fees\n");
         sb.append("List, create, update, retire, or recalculate item fees for a collecting centre.\n\n");
         sb.append("### manage_inward_discount_matrix\n");
@@ -7176,6 +7427,11 @@ public class AnthropicApiService implements Serializable {
           .append("Use method=UPDATE (with id) for a partial update — only include the fields you want to change. ")
           .append("Always confirm with the user before UPDATE — changes affect live inward and billing flows.\n\n");
 
+        sb.append("### manage_loyalty_rates\n");
+        sb.append("Read or set loyalty point earning rates (percent of the bill value) for each membership scheme and bill type. ")
+          .append("Use method=LIST for active rates, LIST_SCHEMES for scheme ids, and SET to set one rate (0 removes it). ")
+          .append("Always confirm with the user before SET.\n\n");
+
         sb.append("## How to Use the Tools\n");
         sb.append("- When a user describes a problem or asks why something behaves a certain way, search the source code first.\n");
         sb.append("- Fetch specific files (Java controllers, XHTML pages) to read the logic that controls the behaviour.\n");
@@ -7275,6 +7531,18 @@ public class AnthropicApiService implements Serializable {
                 new String[][]{
                     {"GET", "/payment-scheme",      "List all active payment schemes. Optional: query (name filter), limit"},
                     {"PUT", "/payment-scheme/{id}", "Partial update: supply only fields to change (e.g. validForInpatientBills, name)"}
+                });
+
+        appendModule(sb, "Loyalty Point Rates", "/loyalty-rates",
+                "Loyalty point earning rates: percent of the bill value, for each membership scheme and bill type. "
+                + "Only the bill type OPD_BILL_WITH_PAYMENT is supported. A rate of 0 removes the rate. "
+                + "The API key must be of type Finance. POST needs the privilege LoyaltyRatesManage. "
+                + "Always confirm with the user before POST.",
+                githubUrl(branch, "developer_docs/api/using-apis/API_LOYALTY_RATES.md"),
+                new String[][]{
+                    {"GET",  "/loyalty-rates",                    "List active rates. Optional: membershipSchemeId"},
+                    {"GET",  "/loyalty-rates/membership-schemes", "List membership scheme ids and names"},
+                    {"POST", "/loyalty-rates",                    "Set one rate. Body: membershipSchemeId, billTypeAtomic, ratePercent (0 to 100)"}
                 });
 
         appendModule(sb, "Pharmacy Items", "/pharmacy/items",
@@ -7601,6 +7869,16 @@ public class AnthropicApiService implements Serializable {
                     {"POST",   "/clinical/metadata?type=X",    "Create a new entry. Body: {name, code, description}. Returns already_exists with id if duplicate name"},
                     {"PUT",    "/clinical/metadata/{id}",      "Update an entry by ID. Body: {name, code, description} (all optional)"},
                     {"DELETE", "/clinical/metadata/{id}",      "Soft-delete an entry by ID"}
+                });
+
+        appendModule(sb, "Maintenance Windows", "/maintenance_windows",
+                "Scheduled maintenance windows shown as a banner. Writing needs an API key whose owner holds the "
+                + "Manage Maintenance Windows privilege. Dates use yyyy-MM-dd HH:mm:ss.",
+                githubUrl(branch, "developer_docs/api/using-apis/API_MAINTENANCE_WINDOWS.md"),
+                new String[][]{
+                    {"GET",    "/maintenance_windows",      "List active and upcoming windows"},
+                    {"POST",   "/maintenance_windows",      "Create a window. Body: {title, message, startAt, endAt, showFromAt (optional, default start minus 24h), institutionIds, departmentIds, reference}"},
+                    {"DELETE", "/maintenance_windows/{id}", "Cancel (soft-retire) a window by ID"}
                 });
 
         appendModule(sb, "Clinical - Favourite Medicines", "/clinical/favourite_medicines",

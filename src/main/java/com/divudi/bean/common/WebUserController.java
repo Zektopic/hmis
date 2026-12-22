@@ -125,6 +125,8 @@ public class WebUserController implements Serializable {
     List<WebUser> items;
     List<WebUser> searchItems;
     private WebUser current;
+    private Long baselineUserId;
+    private boolean baselineServiceAccount;
     private WebUser selected;
     private WebUserLight selectedLight;
     String selectText = "";
@@ -179,6 +181,10 @@ public class WebUserController implements Serializable {
     }
 
     public void removeMultipleUsers() {
+        if (!canManageUsers()) {
+            JsfUtil.addErrorMessage("You are not allowed to do this.");
+            return;
+        }
         if (itemsToRemove == null) {
             JsfUtil.addErrorMessage("Nothing selected");
             return;
@@ -255,13 +261,45 @@ public class WebUserController implements Serializable {
         return user.getWebUserPerson().getNameWithTitle();
     }
 
+    /**
+     * Service account, 2FA Required and Allow SMS may be changed (or set on a
+     * new user) only by a user with the user-management privilege. Without it
+     * the flags go back to their stored values (false for a new user) and a
+     * message is shown.
+     */
+    void refuseProtectedFlagsWithoutPrivilege(boolean wasTwoFactorRequired, boolean wasTwoFactorSmsAllowed, boolean wasServiceAccount) {
+        if ((wasTwoFactorRequired != current.isTwoFactorRequired() || wasTwoFactorSmsAllowed != current.isTwoFactorSmsAllowed()
+                || wasServiceAccount != current.isServiceAccount())
+                && !hasPrivilege(Privileges.AdminManagingUsers.name())) {
+            current.setTwoFactorRequired(wasTwoFactorRequired);
+            current.setTwoFactorSmsAllowed(wasTwoFactorSmsAllowed);
+            current.setServiceAccount(wasServiceAccount);
+            JsfUtil.addErrorMessage("Two-factor settings were not changed. You do not have the privilege to manage users.");
+        }
+    }
+
     public void saveUser() {
+        if (!canManageUsers()) {
+            JsfUtil.addErrorMessage("You are not allowed to do this.");
+            return;
+        }
         if (current == null) {
             return;
         }
         // Load the stored state before the Person is merged: Person.webUser cascades, so the merge can write the WebUser first
         WebUser saved = (current.getId() == null || current.getId() == 0) ? null : getFacade().find(current.getId());
         boolean activationChanged = saved != null && saved.isActivated() != current.isActivated();
+        boolean wasTwoFactorRequired = saved != null && saved.isTwoFactorRequired();
+        boolean wasTwoFactorSmsAllowed = saved != null && saved.isTwoFactorSmsAllowed();
+        boolean wasServiceAccount = saved != null && saved.isServiceAccount();
+        if (saved != null) {
+            keepStoredServiceAccountUnlessChangedHere(wasServiceAccount);
+        }
+        boolean openSetupWindowAfterSave = false;
+        // Manage User is reached only with this privilege, but a form can be posted without the menu; check it here,
+        // before the Person merge below (Person.webUser cascades) can write the submitted flags. A new user counts
+        // as "was off" for every flag, so creating a user with a flag ticked needs the privilege too.
+        refuseProtectedFlagsWithoutPrivilege(wasTwoFactorRequired, wasTwoFactorSmsAllowed, wasServiceAccount);
         // webUserPerson has no cascade, so Contact fields (email, mobile) must be saved on the Person itself
         Person person = current.getWebUserPerson();
         if (person != null) {
@@ -272,30 +310,104 @@ public class WebUserController implements Serializable {
             }
         }
         if (current.getId() == null || current.getId() == 0) {
+            if (current.isTwoFactorRequired()) {
+                if (!twoFactorAuthController.hasUsableStaffMobile(current)) {
+                    current.setTwoFactorRequired(false);
+                    JsfUtil.addErrorMessage("2FA was not set to Required: the staff record has no valid mobile number. Add it, then tick Required on Manage User.");
+                } else {
+                    // Inserted together with the user
+                    current.setTwoFactorSetupWindowStartedAt(new Date());
+                }
+            }
             getFacade().create(current);
+            if (current.isTwoFactorRequired()) {
+                twoFactorAuthController.logRequiredChange(current, false);
+                twoFactorAuthController.logSetupWindowOpened(current);
+            }
+            if (current.isServiceAccount()) {
+                // New user: was=false, so this writes the audit row for the flag
+                twoFactorAuthController.saveServiceAccountFlag(current, false);
+            }
+            // The user now exists: later saves of this form compare against what was just stored
+            rememberServiceAccountBaseline();
             JsfUtil.addSuccessMessage("Saved");
         } else {
-            boolean wasTwoFactorRequired = saved != null && saved.isTwoFactorRequired();
-            boolean wasTwoFactorSmsAllowed = saved != null && saved.isTwoFactorSmsAllowed();
             // Authenticator enrollment is written only by TwoFactorAuthController; don't let a stale copy overwrite it
             TwoFactorAuthController.copyEnrollment(saved, current);
+            if (current.isTwoFactorRequired() && !wasTwoFactorRequired) {
+                if (!twoFactorAuthController.hasUsableStaffMobile(current)) {
+                    // Set-up is proved by an SMS to the staff-record mobile; without it the user could never set up
+                    current.setTwoFactorRequired(false);
+                    JsfUtil.addErrorMessage("2FA was not set to Required: the staff record of " + current.getName()
+                            + " has no valid mobile number. Add the mobile number to the staff record first.");
+                } else {
+                    openSetupWindowAfterSave = true;
+                }
+            }
             // activatedAt records the last activation-state change, so it is also the inactive date (#25078)
             if (activationChanged) {
                 current.setActivatedAt(new Date());
                 current.setActivator(getSessionController().getLoggedUser());
             }
             getFacade().edit(current);
+            if (wasTwoFactorRequired != current.isTwoFactorRequired() || wasTwoFactorSmsAllowed != current.isTwoFactorSmsAllowed()) {
+                // The two flags are insert-only on the entity, so edit() does not write them
+                twoFactorAuthController.saveAdminFlags(current, openSetupWindowAfterSave);
+            }
             if (wasTwoFactorRequired != current.isTwoFactorRequired()) {
                 twoFactorAuthController.logRequiredChange(current, wasTwoFactorRequired);
             }
             if (wasTwoFactorSmsAllowed != current.isTwoFactorSmsAllowed()) {
                 twoFactorAuthController.logSmsAllowedChange(current, wasTwoFactorSmsAllowed);
             }
+            // Insert-only on the entity, so edit() does not write it
+            twoFactorAuthController.saveServiceAccountFlag(current, wasServiceAccount);
+            rememberServiceAccountBaseline();
             JsfUtil.addSuccessMessage("Updated");
         }
     }
 
+    /**
+     * Hardening, tracked under #26862. True only for a normal web login whose user has the Admin privilege.
+     */
+    public boolean isLoggedAdmin() {
+        return getSessionController().isLogged()
+                && getSessionController().getLoggedUser() != null
+                && getSessionController().getLoggedUser().getId() != null
+                && hasPrivilege("Admin");
+    }
+
+    /**
+     * Hardening, tracked under #26862. True for a normal web login whose user
+     * has the Admin privilege or the given privilege (the one the page uses).
+     */
+    public boolean isLoggedAdminOr(String privilege) {
+        if (!getSessionController().isLogged()
+                || getSessionController().getLoggedUser() == null
+                || getSessionController().getLoggedUser().getId() == null) {
+            return false;
+        }
+        return hasPrivilege("Admin") || (privilege != null && hasPrivilege(privilege));
+    }
+
+    /**
+     * Hardening, tracked under #26862. True for a normal web login with the
+     * Admin or AdminManagingUsers privilege.
+     */
+    public boolean canManageUsers() {
+        if (!getSessionController().isLogged()
+                || getSessionController().getLoggedUser() == null
+                || getSessionController().getLoggedUser().getId() == null) {
+            return false;
+        }
+        return hasPrivilege("Admin") || hasPrivilege("AdminManagingUsers");
+    }
+
     public void removeUser() {
+        if (!canManageUsers()) {
+            JsfUtil.addErrorMessage("You are not allowed to do this.");
+            return;
+        }
         if (selected == null) {
             JsfUtil.addErrorMessage("Select a user to remove");
             return;
@@ -320,6 +432,10 @@ public class WebUserController implements Serializable {
     }
 
     public void cancelRetirement() {
+        if (!canManageUsers()) {
+            JsfUtil.addErrorMessage("You are not allowed to do this.");
+            return;
+        }
         if (selected == null) {
             JsfUtil.addErrorMessage("Please select a retired user to revert.");
             return;
@@ -371,7 +487,7 @@ public class WebUserController implements Serializable {
 
     public boolean hasPrivilege(String privilege) {
         boolean hasPri = false;
-        if (grantAllPrivilegesToAllUsersForTesting) {
+        if (isGrantAllPrivilegesToAllUsersForTesting()) {
             return true;
         }
         if (configOptionApplicationController.getBooleanValueByKey("Disabling Developers Privileges in the System", true)) {
@@ -395,8 +511,7 @@ public class WebUserController implements Serializable {
             } catch (Exception e) {
                 return hasPri;
             }
-            if (w.getPrivilege() != null && w.getPrivilege().equals(p)) {
-
+            if (w.getPrivilege() != null && UserPrivilageController.isSamePrivilege(w.getPrivilege(), p)) {
                 hasPri = true;
                 return hasPri;
             }
@@ -413,7 +528,7 @@ public class WebUserController implements Serializable {
             return false;
         }
 
-        if (grantAllPrivilegesToAllUsersForTesting) {
+        if (isGrantAllPrivilegesToAllUsersForTesting()) {
             return true;
         }
 
@@ -529,9 +644,9 @@ public class WebUserController implements Serializable {
 
     public WebUser getCurrent() {
         if (current == null) {
-            current = new WebUser();
-            Person p = new Person();
-            current.setWebUserPerson(p);
+            WebUser fresh = new WebUser();
+            fresh.setWebUserPerson(new Person());
+            setCurrent(fresh);
         }
         return current;
     }
@@ -539,6 +654,32 @@ public class WebUserController implements Serializable {
     public void setCurrent(WebUser current) {
 
         this.current = current;
+        rememberServiceAccountBaseline();
+    }
+
+    /**
+     * Remembers the stored Service account value as it was when this admin
+     * opened the user, so saveUser can tell a change made in this edit session
+     * from a stale copy of a value another admin has since changed (#25868).
+     */
+    private void rememberServiceAccountBaseline() {
+        baselineUserId = current == null ? null : current.getId();
+        baselineServiceAccount = current != null && current.isServiceAccount();
+    }
+
+    /**
+     * Service account value to treat as stored when saving: the value from the
+     * database unless this admin changed the checkbox since opening the user.
+     * Returns the database value to keep, or the submitted value to write.
+     */
+    void keepStoredServiceAccountUnlessChangedHere(boolean storedNow) {
+        // Another admin may have changed the flag since this page was opened; only an edit made here may overwrite it
+        boolean openedWith = (baselineUserId != null && baselineUserId.equals(current.getId())) ? baselineServiceAccount : storedNow;
+        current.setServiceAccount(resolveServiceAccountToSave(current.isServiceAccount(), openedWith, storedNow));
+    }
+
+    static boolean resolveServiceAccountToSave(boolean submitted, boolean openedWith, boolean storedNow) {
+        return submitted != openedWith ? submitted : storedNow;
     }
 
     private WebUserFacade getFacade() {
@@ -550,7 +691,7 @@ public class WebUserController implements Serializable {
     }
 
     public void prepareAdd() {
-        current = new WebUser();
+        setCurrent(new WebUser());
     }
 
     public String navigateToAddNewUser() {
@@ -600,6 +741,10 @@ public class WebUserController implements Serializable {
     }
 
     public String saveNewUser() {
+        if (!canManageUsers()) {
+            JsfUtil.addErrorMessage("You are not allowed to do this.");
+            return "";
+        }
         if (current == null) {
             JsfUtil.addErrorMessage("Nothing to save");
             return "";
@@ -626,6 +771,7 @@ public class WebUserController implements Serializable {
         getCurrent().getWebUserPerson().setCreater(getSessionController().getLoggedUser());
 
         getCurrent().setLoginPage(loginPage);
+        refuseProtectedFlagsWithoutPrivilege(false, false, false);
 
         if (site != null) {
             getCurrent().setSite(site);
@@ -672,9 +818,24 @@ public class WebUserController implements Serializable {
         getCurrent().setCreater(sessionController.getLoggedUser());
         getCurrent().setName((getCurrent().getName()));
         getCurrent().setWebUserPassword(getSecurityController().hashAndCheck(getCurrent().getWebUserPassword()));
+        if (getCurrent().isTwoFactorRequired()) {
+            if (!twoFactorAuthController.hasUsableStaffMobile(getCurrent())) {
+                getCurrent().setTwoFactorRequired(false);
+                JsfUtil.addErrorMessage("2FA was not set to Required: the staff record has no valid mobile number. Add it, then tick Required on Manage User.");
+            }
+        }
+        if (getCurrent().isTwoFactorRequired()) {
+            // Inserted together with the user
+            getCurrent().setTwoFactorSetupWindowStartedAt(new Date());
+        }
         getFacade().create(getCurrent());
+        if (getCurrent().isServiceAccount()) {
+            // New user: was=false, so this writes the audit row for the flag
+            twoFactorAuthController.saveServiceAccountFlag(getCurrent(), false);
+        }
         if (getCurrent().isTwoFactorRequired()) {
             twoFactorAuthController.logRequiredChange(getCurrent(), false);
+            twoFactorAuthController.logSetupWindowOpened(getCurrent());
         }
         if (getCurrent().isTwoFactorSmsAllowed()) {
             twoFactorAuthController.logSmsAllowedChange(getCurrent(), false);
@@ -752,9 +913,9 @@ public class WebUserController implements Serializable {
                 searchItems = getFacade().findAll("name", "%" + selectText + "%",
                         true);
                 if (!searchItems.isEmpty()) {
-                    current = searchItems.get(0);
+                    setCurrent(searchItems.get(0));
                 } else {
-                    current = null;
+                    setCurrent(null);
                 }
             }
         }
@@ -766,6 +927,10 @@ public class WebUserController implements Serializable {
     }
 
     public void delete() {
+        if (!canManageUsers()) {
+            JsfUtil.addErrorMessage("You are not allowed to do this.");
+            return;
+        }
         if (current != null) {
             current.setRetired(true);
             current.setRetiredAt(new Date());
@@ -777,7 +942,7 @@ public class WebUserController implements Serializable {
         }
         recreateModel();
         getItems();
-        current = null;
+        setCurrent(null);
     }
 
     public String navigateToListUsers() {
@@ -981,7 +1146,7 @@ public class WebUserController implements Serializable {
             JsfUtil.addErrorMessage("Please select a user");
             return "";
         }
-        current = selected;
+        setCurrent(selected);
         return "/admin/users/user?faces-redirect=true";
     }
 
@@ -1002,6 +1167,10 @@ public class WebUserController implements Serializable {
     }
 
     public void addWebUserCodesFromUserNames() {
+        if (!isLoggedAdmin()) {
+            JsfUtil.addErrorMessage("You are not allowed to do this.");
+            return;
+        }
         output = null;
         String jpql = "select wu from WebUser wu "
                 + " where wu.retired=false "
@@ -1036,6 +1205,10 @@ public class WebUserController implements Serializable {
     }
 
     public void addStaffCodesFromUserCodes() {
+        if (!isLoggedAdmin()) {
+            JsfUtil.addErrorMessage("You are not allowed to do this.");
+            return;
+        }
         output = null;
         String jpql = "select wu from WebUser wu "
                 + " where wu.retired=false "
@@ -1075,6 +1248,10 @@ public class WebUserController implements Serializable {
     }
 
     public void addStaffStaffCodesFromCodes() {
+        if (!isLoggedAdmin()) {
+            JsfUtil.addErrorMessage("You are not allowed to do this.");
+            return;
+        }
         output = null;
         String jpql = "select s from Staff s "
                 + " where s.retired=false "
@@ -1113,7 +1290,7 @@ public class WebUserController implements Serializable {
             JsfUtil.addErrorMessage("Please select a user");
             return "";
         }
-        current = selected;
+        setCurrent(selected);
         return "/admin/users/change_password?faces-redirect=true";
     }
 
@@ -1267,7 +1444,7 @@ public class WebUserController implements Serializable {
             JsfUtil.addErrorMessage("Please select a user");
             return "";
         }
-        current = selected;
+        setCurrent(selected);
         listWebUserDashboards();
         return "/admin_manage_dashboards?faces-redirect=true";
     }
@@ -1277,7 +1454,7 @@ public class WebUserController implements Serializable {
             JsfUtil.addErrorMessage("Please select a user");
             return "";
         }
-        current = selected;
+        setCurrent(selected);
         Drawer d = drawerController.getUsersDrawer(selected);
         drawerController.setCurrent(d);
         return "/admin/users/drawer?faces-redirect=true";
@@ -1288,7 +1465,7 @@ public class WebUserController implements Serializable {
             JsfUtil.addErrorMessage("Please select a user");
             return "";
         }
-        current = selected;
+        setCurrent(selected);
         return sessionController.navigateToManageWebUserPreferences(current);
     }
 
@@ -1301,6 +1478,10 @@ public class WebUserController implements Serializable {
     }
 
     public void addWebUserDashboard() {
+        if (!canManageUsers()) {
+            JsfUtil.addErrorMessage("You are not allowed to do this.");
+            return;
+        }
         if (current == null) {
             JsfUtil.addErrorMessage("User ?");
             return;
@@ -1317,6 +1498,10 @@ public class WebUserController implements Serializable {
     }
 
     public void removeWebUserDashboard() {
+        if (!canManageUsers()) {
+            JsfUtil.addErrorMessage("You are not allowed to do this.");
+            return;
+        }
         if (webUserDashboard == null) {
             JsfUtil.addErrorMessage("Dashboard ?");
             return;
@@ -1358,6 +1543,10 @@ public class WebUserController implements Serializable {
     }
 
     public String changeCurrentUserPassword() {
+        if (!canManageUsers()) {
+            JsfUtil.addErrorMessage("You are not allowed to do this.");
+            return "";
+        }
         if (getCurrent() == null) {
             JsfUtil.addErrorMessage("Select a User");
             return "";
@@ -1395,6 +1584,10 @@ public class WebUserController implements Serializable {
     }
 
     public String forceChangePasswordOnNextLogin() {
+        if (!canManageUsers()) {
+            JsfUtil.addErrorMessage("You are not allowed to do this.");
+            return "";
+        }
         if (getCurrent() == null) {
             JsfUtil.addErrorMessage("Select a User");
             return "";
@@ -1406,6 +1599,10 @@ public class WebUserController implements Serializable {
     }
 
     public String reverseChangePasswordOnNextLogin() {
+        if (!canManageUsers()) {
+            JsfUtil.addErrorMessage("You are not allowed to do this.");
+            return "";
+        }
         if (getCurrent() == null) {
             JsfUtil.addErrorMessage("Select a User");
             return "";
@@ -1564,11 +1761,21 @@ public class WebUserController implements Serializable {
         this.loginPage = loginPage;
     }
 
+    /**
+     * The testing grant (all privileges, no password check). It never works
+     * while two-factor login is switched on, whatever the field holds.
+     */
     public boolean isGrantAllPrivilegesToAllUsersForTesting() {
-        return grantAllPrivilegesToAllUsersForTesting;
+        return grantAllPrivilegesToAllUsersForTesting
+                && !configOptionApplicationController.isAuthenticatorAppTwoFactorLoginEnabled();
     }
 
     public void setGrantAllPrivilegesToAllUsersForTesting(boolean grantAllPrivilegesToAllUsersForTesting) {
+        if (grantAllPrivilegesToAllUsersForTesting
+                && configOptionApplicationController.isAuthenticatorAppTwoFactorLoginEnabled()) {
+            this.grantAllPrivilegesToAllUsersForTesting = false;
+            return;
+        }
         this.grantAllPrivilegesToAllUsersForTesting = grantAllPrivilegesToAllUsersForTesting;
     }
 

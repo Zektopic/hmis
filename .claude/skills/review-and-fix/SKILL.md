@@ -1,15 +1,6 @@
 ---
 name: review-and-fix
-description: >
-  Deep-review one or more open PRs, apply the resulting fixes, verify each one
-  live (build → local redeploy → Playwright + DB), commit, push, drive CI to
-  green, then reply to the review threads. Use when asked to "fix the review
-  findings on #N", "review and fix PR #N", "clean up #N before merge", on PRs
-  a prior merge-gate run left BLOCKED-REVIEW, or to take over a contributor's
-  or intern's PR and make it mergeable ourselves because it is urgent
-  ("take over #N", "fix Rashmika's PR and make it mergeable", `--urgent`).
-  It never merges, approves, or requests changes — it hands back green, fixed
-  PRs ready for the user's final review and merge.
+description: 'Deep-review open PR(s), apply fixes, verify live, push, drive CI green, reply to threads. Use for "fix the review findings on #N", "review and fix PR #N", "take over #N", --urgent. Never merges.'
 argument-hint: "<pr-number> [pr-number...] | author=<login>[,<login>...] [count=N] [--urgent]"
 ---
 
@@ -250,6 +241,7 @@ In parallel, dispatch the same read-only reviewers `merge-gate` Phase 1 uses:
 `hmis-rules-reviewer` always, `hmis-security-reviewer` when the diff touches
 auth, tokens, signed links, `ws/`, privileges or no-login pages, and
 `hmis-ux-reviewer` (non-blocking) when the diff has `.xhtml`.
+For money, stock or bill logic, run `hmis-rules-reviewer` with `model: opus` and `effort: medium`.
 
 Collect the findings they all return with their categories.
 
@@ -276,6 +268,11 @@ codebase and the known false-positive patterns from `review-pr` /
 - Bootstrap CSS classes where the project uses PrimeFaces.
 - A filter/column that looks "wrong" but matches how a sibling report in
   the same module does it (verify against that sibling before "fixing").
+- A bot suggestion that changes the design or flow, or brings a pattern
+  most of the codebase does not use (row locking on one entity, a new
+  layer, a config toggle): **Declined**. Reply, resolve the thread, do not
+  implement; list it for the lead developer if you still think it has
+  merit ([PR Review §2a](../../../developer_docs/git/pr-review-workflow.md#2a-decline-design-flow-and-off-pattern-suggestions-lead-developer-rule-2026-11-13)).
 
 For each candidate, state: **Valid — will fix** / **False positive —
 <reason>** / **Discuss**. Wait for the user on anything marked Discuss;
