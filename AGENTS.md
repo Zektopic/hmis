@@ -8,27 +8,27 @@
 ## Essential Rules (Always Apply)
 
 ### Working Directory
-0. **🚨 NEVER USE WORKTREE ISOLATION**: Always work directly in the main project checkout directory.
+0. **No worktree isolation**: Work directly in the main project checkout directory.
 
 ### Code Integrity
-4. **🚨 NO MOCK DATA**: Never use mock bills, fake entities, or temporary business-logic workarounds.
-5. **🚨 DISCUSS UNCERTAINTIES**: Discuss with user when uncertain about implementation approach.
-6. **🚨 BACKWARD COMPATIBILITY**: Never “fix” intentional typos (e.g., `purcahseRate`) used for DB compatibility.
-7. **🚨 COMPONENT NAMING**: Never rename composite components without checking all usages.
-8. **🚨 NEVER MODIFY EXISTING CONSTRUCTORS**: Only add new constructors; do not change/remove existing signatures.
-9. **🚨 JPQL FIRST, NATIVE SQL LAST**: Use JPQL by default; use native SQL only with demonstrated constraints.
-10. **🚨 USE `findLongByJpql` FOR COUNT QUERIES**: JPQL `COUNT(...)` should use `findLongByJpql`.
-10a. **🚨 NEVER CHANGE A BEAN'S SCOPE** (`@SessionScoped` → `@ViewScoped` etc.) without discussing it with the lead developer first. CI `bean-scope-guard` fails such PRs unless the lead developer adds the label `scope-change-approved`. See `developer_docs/jsf/bean-scope-policy.md`.
+4. **No mock data**: Never use mock bills, fake entities, or temporary business-logic workarounds.
+5. **Discuss uncertainties**: Discuss with user when uncertain about implementation approach.
+6. **Backward compatibility**: Never “fix” intentional typos (e.g., `purcahseRate`) used for DB compatibility.
+7. **Component naming**: Never rename composite components without checking all usages.
+8. **Never modify existing constructors**: Only add new constructors; do not change/remove existing signatures.
+9. **JPQL first, native SQL last**: Use JPQL by default; use native SQL only with demonstrated constraints.
+10. **Use `findLongByJpql` for count queries**: JPQL `COUNT(...)` should use `findLongByJpql`.
+10a. **Never change a bean's scope** (`@SessionScoped` → `@ViewScoped` etc.) without discussing it with the lead developer first. CI `bean-scope-guard` fails such PRs unless the lead developer adds the label `scope-change-approved`. See `developer_docs/jsf/bean-scope-policy.md`.
 
 ### Deployment
-11. **🚨 NEVER DEPLOY MANUALLY AS ROOT**: Never use root/sudo for Payara deployment paths; use CI/CD.
+11. **Never deploy manually as root**: Never use root/sudo for Payara deployment paths; use CI/CD.
 
 ### Git & Branching
 12. **Issue Auto-Close**: Include issue closing keywords (`Closes #N`) in commits/PRs.
 13. **JSF-only changes**: XHTML/JSF-only changes do not require compile/tests.
-14. **🚨 BASE FEATURE BRANCHES ON `development`**.
-15. **🚨 `development` IS DEFAULT PR TARGET** (not `master`).
-16. **🚨 HOTFIX BRANCHES MUST END WITH `-hotfix`** for production branch targets.
+14. **Base feature branches on `development`**.
+15. **`development` is the default PR target** (not `master`).
+16. **Hotfix branches end with `-hotfix`** for production branch targets.
 
 ---
 These guidelines apply to the entire repository.
@@ -71,6 +71,3 @@ These guidelines apply to the entire repository.
 - PR review workflow: `developer_docs/git/pr-review-workflow.md`
 - REST API dev guide: `developer_docs/api/building-apis/rest-api-development-guide.md`
 - Wiki publishing: `developer_docs/github/wiki-publishing.md`
-
----
-This behavior should persist across all Codex sessions for this project.
