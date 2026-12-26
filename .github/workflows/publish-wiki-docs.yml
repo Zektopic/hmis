@@ -59,7 +59,13 @@ jobs:
 
       - name: Generate navigation from Wiki Article Index
         run: |
-          python tools/generate-wiki-nav.py docs mkdocs.yml mkdocs.generated.yml
+          if [ -f docs/Wiki-Article-Index.md ]; then
+            python tools/generate-wiki-nav.py docs mkdocs.yml mkdocs.generated.yml
+          else
+            # developer_docs fallback: no index, so MkDocs builds the menu itself
+            echo "No Wiki-Article-Index.md - using the default navigation"
+            cp mkdocs.yml mkdocs.generated.yml
+          fi
 
       - name: Build MkDocs site
         run: |
